@@ -3,7 +3,12 @@
 (() => {
   const BRIDGE_ID = "__feishu_block_map__";
 
+  // DATA belongs to the page loaded by this document, even after an SPA
+  // navigation. Never relabel a delayed snapshot with the destination path.
+  const pagePath = window.location.pathname;
+
   const writeData = (): boolean => {
+    if (window.location.pathname !== pagePath) return true;
     const data = (window as any).DATA?.clientVars?.data;
     if (!data?.block_map) return false;
 
@@ -17,6 +22,7 @@
       el = scriptEl;
     }
     el.textContent = JSON.stringify(data.block_map);
+    el.dataset.pagePath = pagePath;
     return true;
   };
 

@@ -1,7 +1,11 @@
 import { collectFormattingInputs } from "./formatting";
+import { safeServiceError, withCredentials } from "./credentials";
+import { platformForURL } from "./site";
 import { generateIllustrations, planIllustrations } from "./illustration-service";
 import {
   ILLUSTRATION_PORT_NAME,
+  normalizeIllustrationPlan,
+  resolveIllustrationStyle,
   type IllustrationBackgroundState,
   type IllustrationItem,
   type IllustrationJobRequest,
@@ -148,7 +152,7 @@ const clearJob = (tabId: number, jobId?: string) => withStateQueue(tabId, async 
 const discardResult = (tabId: number, sourceHash: string, jobId?: string) =>
   withStateQueue(tabId, async () => {
     const state = getJob(tabId)?.state ?? await readPersistedJobState(tabId);
-    if (state?.status !== "success" || state.sourceHash !== sourceHash ||
+    if ((state?.status !== "success" && state?.status !== "planned") || state.sourceHash !== sourceHash ||
         (jobId !== undefined && state.jobId !== jobId)) return;
     await persistJobState(tabId, null);
     illustrationJobs.delete(tabId);
@@ -177,7 +181,7 @@ const runIllustrationJob = async (tabId: number, request: IllustrationJobRequest
   const job: BackgroundIllustrationJob = {
     controller,
     request,
-    state: createProgressState(request, { step: "prepare", label: "步骤 1/3：分析配图位置" })
+    state: createProgressState(request, { step: "prepare", label: "检查配图位置" })
   };
 
   await withStateQueue(tabId, async () => {
@@ -226,14 +230,14 @@ const runIllustrationJob = async (tabId: number, request: IllustrationJobRequest
   };
 
   const stopKeepAlive = startKeepAlive();
-
+  let key = "";
   try {
-    const { doc, settings } = request;
+    const { doc } = request;
     const inputs = collectFormattingInputs(doc);
 
     await publishProgress({
       step: "prepare",
-      label: "步骤 1/3：分析配图位置",
+      label: "检查配图位置",
       detail: `已分析 ${inputs.length} 个内容块`
     });
 
@@ -242,24 +246,32 @@ const runIllustrationJob = async (tabId: number, request: IllustrationJobRequest
       return;
     }
 
-    await publishProgress({ step: "plan", label: "步骤 2/3：规划配图" });
-
-    const plan = await planIllustrations({
-      title: doc.title ?? "",
-      inputs,
-      settings,
-      signal: controller.signal
-    });
-    if (!isCurrentJob(tabId, request.jobId)) return;
-
-    if (plan.length === 0) {
-      await publishResult([], 0);
+    const settings = await withCredentials(request.settings, "illustration");
+    key = settings.apiKey;
+    controller.signal.throwIfAborted();
+    if (request.plan === undefined) {
+      await publishProgress({ step: "plan", label: "规划配图位置和画面" });
+      const plan = await planIllustrations({
+        title: doc.title ?? "",
+        inputs,
+        settings,
+        signal: controller.signal
+      });
+      controller.signal.throwIfAborted();
+      const { jobId, sourceHash } = request;
+      await updateJobState(tabId, jobId, { jobId, sourceHash, status: "planned", plan },
+        { type: "illustration/plan", jobId, plan });
       return;
     }
 
+    // 不再调用规划模型。只生成用户确认的画面，不自动替换失效的锚点。
+    const plan = normalizeIllustrationPlan(request.plan, inputs, settings.maxImages);
+    if (plan.length === 0 || plan.length !== request.plan.length) {
+      throw new Error("请检查配图位置、描述和数量，重新确认后生成");
+    }
     await publishProgress({
       step: "generate",
-      label: "步骤 3/3：生成配图",
+      label: "生成配图",
       detail: `共 ${plan.length} 张`,
       completed: 0,
       total: plan.length
@@ -267,20 +279,20 @@ const runIllustrationJob = async (tabId: number, request: IllustrationJobRequest
 
     const items = await generateIllustrations({
       plan,
-      settings,
+      settings: { ...settings, stylePrompt: resolveIllustrationStyle(settings.stylePrompt, request.themeId) },
       signal: controller.signal,
       onProgress: (current, total) => {
         void publishProgress({
           step: "generate",
-          label: "步骤 3/3：生成配图",
+          label: "生成配图",
           detail: `生成第 ${current}/${total} 张`,
-          completed: current,
+          completed: current - 1,
           total
         });
       }
     });
     if (!isCurrentJob(tabId, request.jobId)) return;
-
+    controller.signal.throwIfAborted();
     await publishResult(items, plan.length);
   } catch (error) {
     if (!isCurrentJob(tabId, request.jobId)) return;
@@ -291,11 +303,7 @@ const runIllustrationJob = async (tabId: number, request: IllustrationJobRequest
       return;
     }
 
-    await publishError(
-      error instanceof Error
-        ? error.message
-        : `智能配图失败 (模型: ${request.settings.model})：请检查模型配置和网络状态`
-    );
+    await publishError(safeServiceError(error, key));
   } finally {
     stopKeepAlive();
   }
@@ -307,7 +315,7 @@ export const setupIllustrationBackground = () => {
     if (port.name !== ILLUSTRATION_PORT_NAME) return;
 
     const tabId = getTabIdFromPort(port);
-    if (tabId == null) {
+    if (tabId == null || platformForURL(port.sender?.url) === "unknown") {
       port.disconnect();
       return;
     }

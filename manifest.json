@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Notion2WeChat",
-  "version": "1.2.1",
-  "description": "Convert Notion pages to WeChat-ready HTML optimized for iOS reading.",
-  "permissions": ["activeTab", "clipboardRead", "clipboardWrite", "scripting", "storage", "unlimitedStorage"],
+  "version": "1.3.0",
+  "description": "将 Notion 与飞书文档排版为公众号正文或 Markdown，支持翻译、排版审阅与配图。",
+  "permissions": ["activeTab", "clipboardWrite", "scripting", "storage", "unlimitedStorage"],
   "host_permissions": [
     "https://www.notion.so/*",
+    "https://notion.so/*",
     "https://app.notion.com/*",
     "https://www.notion.com/*",
     "https://*.notion.site/*",
@@ -19,6 +20,7 @@
     "https://*.larksuite.com/*",
     "https://*.byteimg.com/*"
   ],
+  "options_page": "options.html",
   "action": {
     "default_title": "Notion2WeChat"
   },
@@ -30,6 +32,7 @@
     {
       "matches": [
         "https://www.notion.so/*",
+        "https://notion.so/*",
         "https://app.notion.com/*",
         "https://www.notion.com/*",
         "https://*.notion.site/*",

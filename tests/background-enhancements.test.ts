@@ -77,20 +77,21 @@ const createChrome = (kind: Kind) => {
   Object.assign(globalThis, { chrome: chromeMock });
   (kind === "formatting" ? setupFormattingBackground : setupIllustrationBackground)();
 
-  const connect = (id = tabId) => {
+  const connect = (id = tabId, url: string | null = "https://www.notion.so/test") => {
     const messages: Message[] = [];
+    let disconnected = false;
     let receive: (message: Message) => void = () => {};
     let disconnect: () => void = () => {};
     const port = {
       name: kind,
-      sender: { tab: { id } },
+      sender: { tab: { id }, ...(url !== null ? { url } : {}) },
       postMessage: (message: Message) => messages.push(message),
       onMessage: { addListener: (listener: typeof receive) => { receive = listener; } },
       onDisconnect: { addListener: (listener: () => void) => { disconnect = listener; } },
-      disconnect: () => disconnect()
+      disconnect: () => { disconnected = true; disconnect(); }
     };
     for (const listener of listeners) listener(port);
-    return { messages, send: (message: Message) => receive(message), disconnect: port.disconnect };
+    return { messages, send: (message: Message) => receive(message), disconnect: port.disconnect, disconnected };
   };
   return { tabId, key, storage, hooks, connect,
     removeTab: () => { for (const listener of removedListeners) listener(tabId); }
@@ -103,6 +104,14 @@ const success = (kind: Kind, jobId = "completed-job", sourceHash = "source-a"): 
 });
 
 for (const kind of ["formatting", "illustration"] as const) {
+  test(`${kind}: refuse senders without a supported page URL`, () => {
+    const env = createChrome(kind);
+    for (const url of [null, "", "https://example.invalid/", "https://www.notion.so.invalid/"]) {
+      assert.equal(env.connect(env.tabId, url).disconnected, true);
+    }
+    assert.equal(env.connect().disconnected, false);
+    assert.equal(env.connect(env.tabId, "https://team.feishu.cn/docx/abc").disconnected, false);
+  });
   test(`${kind}: discarded persisted success does not return when reopening the drawer`, async () => {
     const env = createChrome(kind);
     env.storage.set(env.key, success(kind));

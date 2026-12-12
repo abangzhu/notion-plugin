@@ -14,8 +14,15 @@ export type FormattingBlockSummary = {
   type: Block["type"];
   level?: 1 | 2 | 3;
   text: string;
-  emphasisCandidates?: { id: string; text: string }[];
+  title?: string;
+  section?: string;
+  hasEmphasis?: boolean;
+  quoteCard?: boolean;
+  needsContext?: boolean;
+  emphasisCandidates?: { id: string; text: string; kind?: CandidateKind }[];
 };
+
+type CandidateKind = "metric" | "claim" | "action" | "sentence" | "clause";
 
 // AI 只能输出"排版决策指令"，schema 中没有任何正文文字字段 → 构造性保证不改字
 export type ConvertOperation =
@@ -44,7 +51,7 @@ export type FormattingJobRequest = {
   jobId: string;
   sourceHash: string;
   doc: Doc;
-  settings: FormattingSettings;
+  settings: Partial<FormattingSettings> & { signature?: string };
 };
 
 export type FormattingPortClientMessage =
@@ -81,11 +88,17 @@ export type FormattingPortServerMessage =
   | { type: "formatting/error"; jobId: string; message: string };
 
 // 排版额外说明的默认值：用户留空时回退到它（设置面板会预填，可直接修改或一键恢复）
-export const DEFAULT_FORMATTING_INSTRUCTIONS = [
+const PREVIOUS_DEFAULT_INSTRUCTIONS = [
   "面向手机端公众号读者，优先保证阅读节奏：每 3～5 段给读者一个视觉落点即可，不要堆砌卡片。",
   "优先用段内强调标出核心结论、关键数字和可执行建议；只有独立成段的观点总结才转为重点卡片。",
   "提示、注意事项、风险提醒用 Callout；明确的操作流程（第一步/然后/最后）合并为步骤卡。",
   "金句卡只留给真正适合被截图转发的一句话，全文不超过 2 张。"
+].join("\n");
+
+export const DEFAULT_FORMATTING_INSTRUCTIONS = [
+  "先看文章体裁和已有层级。教程突出操作，报告突出结论及限制，访谈和随笔保留作者节奏。",
+  "读者只扫标题和粗体也应理解原意。保留否定、转折、条件、单位和比较基准，避免孤立强调数字。",
+  "优先段内加粗。已编号的步骤保留原样。金句卡全文最多 2 张，原文层次清晰时可以不做任何调整。"
 ].join("\n");
 
 export const DEFAULT_FORMATTING_SETTINGS: FormattingSettings = {
@@ -104,6 +117,7 @@ export const normalizeFormattingSettings = (
   value?: Partial<FormattingSettings> | null
 ): FormattingSettings => {
   const merged = { ...DEFAULT_FORMATTING_SETTINGS, ...(value ?? {}) };
+  const extra = String(merged.extraInstructions ?? "").trim();
   const aggressiveness = AGGRESSIVENESS_VALUES.includes(merged.aggressiveness as FormattingAggressiveness)
     ? (merged.aggressiveness as FormattingAggressiveness)
     : DEFAULT_FORMATTING_SETTINGS.aggressiveness;
@@ -115,8 +129,8 @@ export const normalizeFormattingSettings = (
       String(merged.model ?? DEFAULT_FORMATTING_SETTINGS.model).trim() ||
       DEFAULT_FORMATTING_SETTINGS.model,
     aggressiveness,
-    // 留空即使用默认说明（旧版本存的空字符串也会迁移到默认值）
-    extraInstructions: String(merged.extraInstructions ?? "").trim() || DEFAULT_FORMATTING_INSTRUCTIONS,
+    // 设置页曾将旧版默认说明直接写入配置。只迁移完全匹配的文本，保留自定义要求。
+    extraInstructions: !extra || extra === PREVIOUS_DEFAULT_INSTRUCTIONS ? DEFAULT_FORMATTING_INSTRUCTIONS : extra,
     chunkThreshold: Number.isFinite(merged.chunkThreshold)
       ? Math.max(2000, Number(merged.chunkThreshold))
       : DEFAULT_FORMATTING_SETTINGS.chunkThreshold,
@@ -136,7 +150,7 @@ const djb2 = (input: string): string => {
 
 // 排版设置 hash（剔除 apiKey），用于缓存键，避免敏感信息进入存储键
 export const hashFormatting = (settings: FormattingSettings): string =>
-  `fmt_v2_${djb2(JSON.stringify({ ...settings, apiKey: "" }))}`;
+  `fmt_v3_${djb2(JSON.stringify({ ...settings, apiKey: "" }))}`;
 
 // === 纯文本提取（仅用于摘要与不改字校验，不含渲染层附加的 icon/序号） ===
 
@@ -174,40 +188,84 @@ const blockInlineText = (block: Block): string => {
 
 const MAX_SUMMARY_LEN = 200;
 
-// Candidate IDs refer to exact source spans. The model chooses meaning, never offsets or text.
+// Keep qualifiers and the claim they qualify together. If the complete span would be too
+// long or would cross a link, code or other styled run, leave the source untouched.
+const qualification = /不|没|无|未|并非|无法|却|但|然而|只是|除非|如果|若|仅|才可能|尽管|虽然|也许|可能|尚|前提|取决于|假如|否则|\b(?:but|however|unless|if|only|except|although|yet|might|may|could|no|not|never|without|despite|provided|cannot)\b|n['’]t\b/iu;
+const continuesClaim = /^\s*(?:但|不过|然而|只是|反之|相反|前提是|除非|这并不|这不|仅限|仍需|尚未|需要注意|值得注意|事实上|实际[上是]|(?:but|however|yet|unless|except|in fact|that said|this (?:does not|may not|is limited))\b)/iu;
+const metric = /\d[\d,.]{0,24}\s{0,4}(?:[%％‰]|个?百分点|倍|万|亿|元|毫秒|小时|分钟|人次|秒|天|年内|(?:ms|seconds?|hours?|days?|percent|million)\b)|(?:增长|减少|下降|降低|提高|升至|降至|节省|翻倍|提升|从).{0,12}\d/iu;
+const claim = /关键|本质|结论|核心|才是|意味着|因此|由此可见|结果表明|\b(?:therefore|conclusion|means|finding|key)\b/iu;
+const action = /建议|务必|切记|优先|确保|应当|需要|请先|\b(?:must|should|ensure|recommend)\b/iu;
+const hasAuthorEmphasis = (children: Inline[]) => children.some(child =>
+  child.type === "bold" || child.type === "highlight" || child.type === "underline" ||
+  ("color" in child && Boolean(child.color)));
+
 const emphasisCandidates = (block: Block) => {
-  if (block.type !== "paragraph") return [];
-  if (block.children.some((child) => child.type === "bold" || child.type === "highlight")) return [];
+  if (block.type !== "paragraph" || hasAuthorEmphasis(block.children)) return [];
   const text = inlineText(block.children);
-  const candidates: { id: string; text: string; start: number; end: number }[] = [];
-  const pattern = /[^\n]+?(?:[。！？；，]|[.!?;,](?=\s|$)|(?=\n|$))/gu;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
-    const trimmed = match[0].trim();
-    const start = match.index + match[0].indexOf(trimmed);
+  const candidates: { id: string; text: string; start: number; end: number; kind: CandidateKind }[] = [];
+  const add = (raw: string, at: number, wholeSentence: boolean) => {
+    const trimmed = raw.trim();
+    if (trimmed.length < 4 || trimmed.length > 64 || !/\p{L}/u.test(trimmed)) return;
+    const kind: CandidateKind = metric.test(trimmed) ? "metric" : claim.test(trimmed) ? "claim" :
+      action.test(trimmed) ? "action" : wholeSentence ? "sentence" : "clause";
+    // A concise standalone metric needs its baseline and unit, even in a short paragraph.
+    if (trimmed.length > text.length * 0.4 && !(wholeSentence && kind === "metric" && trimmed.length <= 32)) return;
+    const start = at + raw.indexOf(trimmed);
     const end = start + trimmed.length;
-    if (trimmed.length < 4 || trimmed.length > 64 || trimmed.length > text.length * 0.4) continue;
     let offset = 0;
     const plain = block.children.every((child) => {
       const overlaps = offset < end && offset + child.content.length > start;
       offset += child.content.length;
       return !overlaps || (child.type === "text" && !child.color);
     });
-    if (plain) candidates.push({ id: `span_${start}_${end}`, text: trimmed, start, end });
+    if (plain) candidates.push({ id: `span_${start}_${end}`, text: trimmed, start, end, kind });
+  };
+
+  const sentences = [...text.matchAll(/[^\n]+?(?:[。！？][”’」』]*|[.!?]["”’]*(?=\s|$)|(?=\n|$))/gu)];
+  for (let i = 0; i < sentences.length; i++) {
+    const sentence = sentences[i][0];
+    const at = sentences[i].index!;
+    if (continuesClaim.test(sentence) || continuesClaim.test(sentences[i + 1]?.[0] ?? "")) continue;
+    add(sentence, at, true);
+    if (qualification.test(sentence) || metric.test(sentence)) continue;
+    // Retain exact offsets and punctuation across multiple plain inline runs.
+    for (const part of sentence.matchAll(/.+?(?:[，；]|[,;](?=\s)|$)/gu)) {
+      if (part[0] !== sentence) add(part[0], at + part.index!, false);
+    }
   }
-  return candidates.slice(0, 12);
+  const priority = { metric: 0, claim: 1, action: 2, sentence: 3, clause: 4 };
+  return candidates.sort((a, b) => priority[a.kind] - priority[b.kind]).slice(0, 8);
 };
 
-export const collectFormattingInputs = (doc: Doc): FormattingBlockSummary[] =>
-  doc.blocks.map((block, index) => ({
-    blockId: `blk_${index}`,
-    type: block.type,
-    ...(block.type === "heading" ? { level: block.level } : {}),
-    text: blockInlineText(block).slice(0, MAX_SUMMARY_LEN),
-    ...(block.type === "paragraph" ? {
-      emphasisCandidates: emphasisCandidates(block).map(({ id, text }) => ({ id, text }))
-    } : {})
-  }));
+export const collectFormattingInputs = (doc: Doc): FormattingBlockSummary[] => {
+  const headings: string[] = [];
+  const title = doc.title?.trim().slice(0, 100);
+  const previews = doc.blocks.map(block => blockInlineText(block).slice(0, MAX_SUMMARY_LEN));
+  return doc.blocks.map((block, index) => {
+    const text = previews[index];
+    if (block.type === "heading") {
+      headings.length = block.level - 1;
+      headings.push(text);
+    }
+    const section = headings.filter(Boolean).join(" / ").slice(-100);
+    const summary: FormattingBlockSummary = {
+      blockId: `blk_${index}`,
+      type: block.type,
+      ...(block.type === "heading" ? { level: block.level } : {}),
+      ...(block.type === "quote" && block.variant === "card" ? { quoteCard: true } : {}),
+      ...(index === 0 && title ? { title } : {}),
+      ...(section ? { section } : {}),
+      text
+    };
+    if (block.type === "paragraph") {
+      if (hasAuthorEmphasis(block.children)) summary.hasEmphasis = true;
+      if (continuesClaim.test(text) || continuesClaim.test(previews[index + 1] ?? "")) summary.needsContext = true;
+      summary.emphasisCandidates = summary.needsContext ? [] :
+        emphasisCandidates(block).map(({ id, text, kind }) => ({ id, text, kind }));
+    }
+    return summary;
+  });
+};
 
 const emphasizeInline = (block: Block, candidateId: string): Block => {
   const candidate = emphasisCandidates(block).find((span) => span.id === candidateId);
@@ -221,7 +279,7 @@ const emphasizeInline = (block: Block, candidateId: string): Block => {
     if (left >= right) return [child];
     return [
       ...(left > 0 ? [{ ...child, content: child.content.slice(0, left) }] : []),
-      { type: "bold", content: child.content.slice(left, right), color: "accent" as const },
+      { type: "bold", content: child.content.slice(left, right) },
       ...(right < child.content.length ? [{ ...child, content: child.content.slice(right) }] : [])
     ];
   });
@@ -240,7 +298,7 @@ const sanitizeEmoji = (icon?: string): string | undefined => {
   if (!icon) return undefined;
   const trimmed = icon.trim();
   if (!trimmed) return undefined;
-  return Array.from(trimmed).length > 6 ? "💡" : trimmed;
+  return ["💡", "⚠️", "📌", "✅", "ℹ️"].includes(trimmed) ? trimmed : "💡";
 };
 
 const convertBlock = (block: Block, op: ConvertOperation): Block => {
@@ -361,6 +419,8 @@ export const applyFormattingWithAnchors = (
 export const applyFormattingOperationsToDoc = (doc: Doc, operations: FormattingOperation[]): Doc =>
   applyFormattingWithAnchors(doc, operations).doc;
 
+const numberedStep = /^\s*(?:第\s*[一二三四五六七八九十百\d]+\s*步|步骤\s*[一二三四五六七八九十\d]+|step\s*\d+|[（(][一二三四五六七八九十\d]+[)）]|[一二三四五六七八九十\d]+[、．:：)）.\s]|[①-⑳])/iu;
+
 // Validate model output and cached plans before rendering. One structural change per block,
 // at most one visual card/group per four source blocks; inline emphasis has a separate budget.
 export const normalizeFormattingOperations = (
@@ -370,29 +430,37 @@ export const normalizeFormattingOperations = (
   if (!Array.isArray(value)) return [];
   const byId = new Map(inputs?.map((input) => [input.blockId, input]));
   const validId = (id: unknown): id is string =>
-    typeof id === "string" && /^blk_\d+$/.test(id) && (!inputs || byId.has(id));
+    typeof id === "string" && /^blk_(?:0|[1-9]\d*)$/.test(id) &&
+    Number.isSafeInteger(Number(id.slice(4))) && (!inputs || byId.has(id));
   const indexOf = (id: string) => Number(id.slice(4));
   const valid: FormattingOperation[] = [];
   for (const op of value) {
     if (!op || typeof op !== "object") continue;
     if (op.op === "convert" && validId(op.blockId)) {
       const input = byId.get(op.blockId);
-      if (input && input.type !== "paragraph") continue;
+      if (input && (input.type !== "paragraph" || !input.text.trim() || input.needsContext || input.hasEmphasis)) continue;
       if (op.to === "heading") {
         if (![1, 2, 3].includes(op.level) || (input && (input.text.length > 48 || /[。！？\n]/u.test(input.text)))) continue;
         valid.push({ op: "convert", blockId: op.blockId, to: "heading", level: op.level });
       } else if (["quote-card", "callout", "emphasis"].includes(op.to)) {
         if (input && input.text.length > (op.to === "quote-card" ? 90 : 180)) continue;
+        if (input && op.to === "quote-card" &&
+            /[。！？\n]|[.!?]\s/u.test(input.text.trim().replace(/["”’」』]+$/u, "").slice(0, -1))) continue;
         valid.push({ op: "convert", blockId: op.blockId, to: op.to,
-          ...(op.to === "callout" && typeof op.icon === "string" ? { icon: sanitizeEmoji(op.icon) } : {}) });
+          ...(op.to === "callout" && typeof op.icon === "string" ? { icon: sanitizeEmoji(op.icon) ?? "💡" } : {}) });
       }
     } else if (op.op === "emphasize-inline" && validId(op.blockId) && typeof op.candidateId === "string") {
       if (!byId.get(op.blockId)?.emphasisCandidates?.some((candidate) => candidate.id === op.candidateId)) continue;
       valid.push({ op: "emphasize-inline", blockId: op.blockId, candidateId: op.candidateId });
     } else if (op.op === "group-steps" && Array.isArray(op.blockIds)) {
-      if (op.blockIds.length < 2 || op.blockIds.length > 6 || !op.blockIds.every(validId)) continue;
+      if (op.blockIds.length < 2 || op.blockIds.length > 6 || !Array.from(op.blockIds).every(validId)) continue;
       const ids = op.blockIds as string[];
-      if (ids.some((id, i) => (inputs && byId.get(id)?.type !== "paragraph") || (i > 0 && indexOf(id) !== indexOf(ids[i - 1]) + 1))) continue;
+      if (ids.some((id, i) => {
+        const block = byId.get(id);
+        return (block && (block.type !== "paragraph" || !block.text.trim() || block.hasEmphasis ||
+                          block.needsContext || numberedStep.test(block.text))) ||
+          (i > 0 && indexOf(id) !== indexOf(ids[i - 1]) + 1);
+      })) continue;
       if (op.ordered !== undefined && typeof op.ordered !== "boolean") continue;
       valid.push({ op: "group-steps", blockIds: ids, ordered: op.ordered ?? true });
     } else if (op.op === "insert-divider" && validId(op.afterBlockId)) {
@@ -405,29 +473,48 @@ export const normalizeFormattingOperations = (
   const priority = (op: FormattingOperation) => op.op === "emphasize-inline" ? 0 : op.op === "insert-divider" ? 2 : 1;
   valid.sort((a, b) => priority(a) - priority(b) || position(a) - position(b));
   const occupied = new Set<number>();
-  const decorations = (inputs ?? []).filter((b) => ["quote", "callout", "emphasis", "steps"].includes(b.type)).map((b) => indexOf(b.blockId));
-  const dividers: number[] = [];
+  const positions = (test: (block: FormattingBlockSummary) => boolean) =>
+    new Set((inputs ?? []).filter(test).map(b => indexOf(b.blockId)));
+  const decorations = positions(b => ["quote", "callout", "emphasis", "steps"].includes(b.type));
+  const bold = positions(b => Boolean(b.hasEmphasis));
+  const dividers = positions(b => b.type === "divider");
+  const boundaries = positions(b => b.type === "image" || b.type === "heading");
+  const nearby = (items: Set<number>, index: number, distance: number): boolean => {
+    for (let offset = -distance; offset <= distance; offset++) {
+      if (items.has(index + offset)) return true;
+    }
+    return false;
+  };
   const result: FormattingOperation[] = [];
-  const total = inputs?.length ?? Math.max(0, ...valid.map(position)) + 1;
+  const total = inputs?.length ?? valid.reduce((max, op) => Math.max(max, position(op) + 1), 0);
   const cardLimit = Math.ceil(total / 4);
-  let cardCount = decorations.length;
-  let emphasisCount = 0;
+  let cardCount = decorations.size;
+  let quoteCount = positions(b => Boolean(b.quoteCard)).size;
   for (const op of valid) {
     const index = position(op);
     if (op.op === "insert-divider") {
-      if (index === 0 || occupied.has(index) || decorations.some((i) => Math.abs(i - index) < 2) || dividers.some((i) => Math.abs(i - index) < 6)) continue;
-      dividers.push(index);
+      if (index === 0 || occupied.has(index) || boundaries.has(index) || boundaries.has(index + 1) ||
+          nearby(decorations, index, 1) || nearby(dividers, index, 5)) continue;
+      dividers.add(index);
       result.push(op);
       continue;
     }
     const indices = op.op === "group-steps" ? op.blockIds.map(indexOf) : [index];
     if (indices.some((i) => occupied.has(i))) continue;
     const card = op.op === "group-steps" || (op.op === "convert" && op.to !== "heading");
-    if (card && (cardCount >= cardLimit || decorations.some((i) => indices.some((j) => Math.abs(i - j) < 4)))) continue;
-    if (op.op === "emphasize-inline" && emphasisCount >= Math.ceil(total / 3)) continue;
-    if (op.op === "emphasize-inline") emphasisCount++;
+    if (card && (cardCount >= cardLimit || indices.some(i => nearby(decorations, i, 3)))) continue;
+    if (card && op.op === "convert" && nearby(bold, index, 1)) continue;
+    if (op.op === "emphasize-inline") {
+      if (bold.size >= Math.ceil(total / 3) || nearby(bold, index, 2) || nearby(decorations, index, 1)) continue;
+      bold.add(index);
+    }
+    if (op.op === "convert" && op.to === "heading") boundaries.add(index);
+    if (op.op === "convert" && op.to === "quote-card") {
+      if (quoteCount >= 2) continue;
+      quoteCount++;
+    }
     if (card) {
-      decorations.push(...indices);
+      indices.forEach(i => decorations.add(i));
       cardCount++;
     }
     indices.forEach((i) => occupied.add(i));

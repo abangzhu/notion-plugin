@@ -42,41 +42,57 @@ export const buildImageMap = (results: ImageLoadResult[]): ImageMap => {
   return map;
 };
 
-const loadSingleImage = (url: string): Promise<ImageLoadResult> =>
+const loadSingleImage = (url: string, signal?: AbortSignal): Promise<ImageLoadResult> =>
   new Promise((resolve) => {
     const img = new Image();
+    const finish = (result: ImageLoadResult) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      img.onload = img.onerror = null;
+      resolve(result);
+    };
+    const abort = () => {
+      finish({ url, error: "图片加载中断" });
+      img.removeAttribute("src");
+    };
+    const timer = setTimeout(abort, 20000);
+    signal?.addEventListener("abort", abort, { once: true });
     img.crossOrigin = "anonymous";
     img.onload = () => {
       try {
         const canvas = document.createElement("canvas");
         canvas.width = img.naturalWidth;
         canvas.height = img.naturalHeight;
-        const ctx = canvas.getContext("2d")!;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error();
         ctx.drawImage(img, 0, 0);
-        resolve({ url, dataUri: canvas.toDataURL() });
+        const dataUri = canvas.toDataURL();
+        if (!dataUri.startsWith("data:image/")) throw new Error();
+        finish({ url, dataUri });
       } catch {
-        resolve({ url, error: "Canvas conversion failed" });
+        finish({ url, error: "无法内嵌图片" });
       }
     };
-    img.onerror = () => resolve({ url, error: "Image load failed" });
+    img.onerror = () => finish({ url, error: "图片加载失败" });
     img.src = url;
   });
 
-export const preloadImages = async (
-  urls: string[],
-  onProgress?: (loaded: number, total: number) => void
-): Promise<ImageLoadResult[]> => {
-  const CONCURRENCY = 3;
+export async function preloadImages(
+  urls: string[], onProgress?: (loaded: number, total: number, item: ImageLoadResult) => void,
+  signal?: AbortSignal
+): Promise<ImageLoadResult[]> {
+  let next = 0;
   let loaded = 0;
   const results: ImageLoadResult[] = [];
-
-  for (let i = 0; i < urls.length; i += CONCURRENCY) {
-    const batch = urls.slice(i, i + CONCURRENCY);
-    const batchResults = await Promise.all(batch.map(loadSingleImage));
-    results.push(...batchResults);
-    loaded += batchResults.length;
-    onProgress?.(loaded, urls.length);
-  }
-
+  const worker = async () => {
+    while (!signal?.aborted && next < urls.length) {
+      const index = next++;
+      const item = await loadSingleImage(urls[index], signal);
+      if (signal?.aborted) return;
+      results[index] = item;
+      onProgress?.(++loaded, urls.length, item);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, urls.length) }, worker));
   return results;
-};
+}

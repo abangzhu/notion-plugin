@@ -1,142 +1,74 @@
 # Notion2WeChat
 
-A Chrome Extension that converts Notion / Feishu (Lark) pages into publishable content — WeChat-optimized HTML, Markdown, and AI-powered translation powered by OpenAI.
+Preview a Notion, Feishu or Lark document and copy it into the WeChat Official Accounts editor or export Markdown. Themes, typography, previews and copying work without an API key. Connect a model service for optional translation, formatting suggestions and illustrations.
 
-## Features
+[中文](./README.md)
 
-- One-click copy as WeChat Official Account format (images auto-converted to Base64, ready to paste into WeChat editor)
-- One-click copy as Markdown
-- AI one-click translation of Notion page content (Chinese / English bidirectional)
-- AI formatting with inline emphasis, highlight cards, quotes, and step lists; reformat or clear formatting when needed
-- AI illustration generation with cancellation and removal of generated images while keeping the current formatting
-- Two AI translation modes: `Quick` / `Normal`
-- Toggle between `Original / Translated` preview
-- Toggle between `WeChat / Markdown` preview formats
-- After translation, preview content can be copied as WeChat format or Markdown
-- Settings for API keys, OpenAI / LiteLLM-compatible endpoints, separate language and image models, target language, audience, style presets, glossary, and more
-- Model list from [`src/translation-models.json`](./src/translation-models.json), easily extensible
-- Translation prompt templates in `src/prompts/`, developers can adjust prompts and constraints directly
-- 14 built-in themes: `Apple White`, `Bauhaus`, `Swiss Grid`, `Warm Paper`, `Mist Blue`, `Default`, `Notion White`, `Matcha Planner`, `Academia Archive`, `Bento OS`, `Vibrant Orange`, `Ocean Blue`, `Tech Black`, `Magic Red`
-- Font switching and font size scaling
-- Automatic link reference numbering (inline `[n]` + footnote references)
-- Real-time preview in a slide-out drawer
-  - Click `WeChat`: preview WeChat HTML output
-  - Click `Markdown`: preview Markdown text
-  - Click `Translate`: generate translation and switch to translated preview
+## Installation and updates
 
-## Image Handling
+1. Run `npm install` and `npm run build` in the project root.
+2. Visit `chrome://extensions`, enable Developer mode, click **Load unpacked** and select the project root containing `manifest.json`.
+3. After rebuilding, reload the extension in Chrome and refresh any open Notion, Feishu or Lark tabs.
 
-When the drawer opens, the extension automatically preloads all images on the page and converts them to Base64 data URIs. When copying as WeChat format, images are already embedded as Base64 in the HTML — they display correctly when pasted into the WeChat editor with no dependency on external image URLs.
+On this development machine, use `/Users/andrewwong/dev/ClaudeCode/Notion-Plugin` only. Keep `/Users/andrewwong/Documents/ClaudeCode/Notion-Plugin` for reference and leave it unloaded. On other machines, select your own project directory.
 
-- Progress is shown in the status bar during loading (e.g., `Loading images 2/5`)
-- Failed images fall back to their original URL with a failure count notification
-- Images are automatically reloaded when switching pages or refreshing
+## From document to WeChat draft
 
-## Long Notion Pages
+1. Open a Notion page or a Feishu or Lark document under `/docx/` or `/wiki/`. Click the extension icon to open the drawer.
+2. Choose 公众号 for the **375px mobile preview**. Its 16px side margins leave 343px for text. Switch to a wide preview for proofreading.
+3. Use 复制标题 to fill in the WeChat title field. The body omits the separate page title by default. You can include it in the body instead. A matching first heading is deduplicated.
+4. Check the draft and image counts in the footer. Click 复制公众号正文 and paste into the WeChat body editor. For Markdown, switch output formats and click 复制 Markdown. Markdown includes the title by default, retains the original tables and hides the WeChat styling controls.
+5. Save and reopen the draft. Check heading wraps, images, references, code and tables on a phone. WeChat may adjust pasted styles or images, and device fonts can affect line breaks.
 
-Notion mounts only part of a long page around the current reading position. The extension scans from the top in overlapping windows, accumulates blocks in document order using `data-block-id` for deduplication, and restores the original scroll position. The page may scroll briefly when opening or refreshing the drawer; extraction should cover the same content regardless of the starting position.
+### Images and links
 
-If content is missing, first check the extension's loaded directory, then reload the extension and refresh the Notion page. See the [version consolidation and acceptance checklist](./docs/version-consolidation.md).
+The drawer attempts to embed each source image as a Base64 data URI and displays progress. Retry failed images or explicitly keep the original URLs when copying. Remote links may expire or require authentication, so check the images after pasting. Markdown keeps the original image URLs. WeChat output uses numbered references such as `[1]` with the addresses at the end of the article.
 
-## Feishu Document Support
+### Templates and typography
 
-Supports both Feishu `/docx/` and `/wiki/` page paths with a tiered extraction strategy:
+Version 1.3 includes 17 templates, recent choices, favorites and a reusable personal style. Switching templates incurs no model requests.
 
-1. **Data extraction** (preferred for `/docx/` pages) — A MAIN world script reads `window.DATA.clientVars.data.block_map` to get the full document structure directly, bypassing virtual scrolling
-2. **Scroll-based accumulation** (fallback for `/wiki/` pages) — Feishu wiki pages use virtual scrolling and don't expose a global data object. The extension automatically scrolls from top to bottom, collecting visible DOM blocks at each step and deduplicating via content hashing to assemble the full document
+| Article | Suggested template | Default size, line height and paragraph gap |
+| --- | --- | --- |
+| Everyday writing | 简约白 | 16px, 1.8, 16px |
+| Long reads | 杂志 | 17px, 1.85, 20px |
+| Technical tutorials | 极客蓝 | 16px, 1.75, 16px |
+| Reports | 雾蓝 | 16px, 1.8, 18px |
 
-Both strategies are transparent to the user — the optimal path is chosen automatically when the drawer opens.
+Other modern templates include 暖纸文艺, 荧光笔, 包豪斯 and 瑞士网格. The classic collection includes 经典素排, Notion 白, 抹茶计划, 学院档案, Bento OS, 活力橙, 海蓝色, 科技黑 and 魔力红.
 
-## Supported Content Formats
+- Body text and headings inherit the reader's fonts by default. Code uses monospace. Adjust the body size from 14 to 18px in 1px increments and change paragraph spacing and line height. Headings can independently use a template font or a Song-style serif. Missing fonts fall back to those available on the device. For emphasis, follow the template, use bold alone or highlight short phrases.
+- WeChat tables support automatic layout, original layout, transposition and individual records. Automatic layout estimates width from column count and cell contents. It can transpose a wide, regular table with headers or list the records separately. Tables with uneven rows or missing headers keep their original layout.
 
-- List (ordered / unordered)
-- Heading (H1 / H2 / H3)
-- Image
-- Code (language detection, macOS window decoration, Notion native code block support)
-- Quote
-- Callout
-- Divider
-- Table (header row detection)
-- Paragraph / Link / Bold / Italic / Strikethrough / Underline / Highlight / Inline Code
+## Optional AI features
 
-## AI Translation
+Open the extension settings page from the drawer, enter an API key, choose language and image models, then save. Leave the endpoint blank for OpenAI or use a compatible gateway such as LiteLLM. Language tasks require the Responses API. Image generation requires the Images API. Use HTTPS for custom gateways. HTTP is also accepted on loopback addresses. Omit credentials, query strings and fragments from the URL.
 
-- Translation powered by the OpenAI official SDK
-- Supports the OpenAI API and OpenAI-compatible gateways such as LiteLLM, with separate language and image model settings
-- Target language toggle: `Chinese / English`
-- Target audience selection: `General / Technical / Academic / Business`
-- Style presets: `Narrative / Formal / Technical / Literal / Academic / Business / Humorous / Conversational / Elegant`
-- Custom glossary, preserved terms, and extra instructions
-- Session-level translation cache — identical source + settings combinations are instantly restored
-- Categorized error messages on translation failure (invalid API key, rate limit, timeout, etc.) with a retry button
+- **Translation** supports Chinese and English. Override the suggested direction in the drawer. Normal mode analyzes terminology and tone first. Quick mode translates directly. Configure the audience, style, glossary, terms to preserve, additional instructions and chunk limits. The translator includes the page title and preserves link destinations locally. It retries missing, duplicate, blank or malformed items once and reports an error if the translation is still incomplete.
+- **Formatting** suggests emphasis, headings, highlights and grouped steps at specific source positions. Locate, undo or lock each suggestion. Locked edits survive reformatting. The original and translation keep separate edits. Clearing formatting preserves illustrations.
+- **Illustrations** start with a language model proposing locations, purposes and scene descriptions. Edit the prompts and select the proposed images. Generation calls the image model only after confirmation. Each draft can have up to four generated images. Regenerate or remove them individually. Custom style instructions take precedence over the template's default style. Changing templates keeps existing images.
 
-## Translation Settings
+### Privacy and cost
 
-Before using translation for the first time, configure the following in the settings panel:
+- The key is stored locally by the extension and managed in its settings page. The background worker makes requests. The document drawer never receives the key. Save an empty key to disable AI. Use only trusted gateways, as they receive your key.
+- AI commands send relevant article content, terminology or prompts to the configured service. A connection test sends a short request. Tests, translation, formatting, illustration planning, generation and retries may incur charges.
+- Translations, formatting and illustrations are cached locally with a 14-day expiry. Per-category limits may evict older entries sooner. Reopening a document can restore matching results. Regenerating sends a new request.
 
-- `API Key`
-- `API URL` (optional; leave empty for the official OpenAI endpoint)
-- `Model`
-- `Target Language`
-- `Translation Mode`
-- `Target Audience`
-- `Style Preset`
-- `Glossary`
-- `Preserved Terms`
-- `Extra Instructions`
-- `Chunk Threshold`
-- `Max Units per Chunk`
+## Extraction and troubleshooting
 
-## Installation & Usage
+Supported blocks include paragraphs, three heading levels, ordered and unordered lists, images, highlighted code blocks, quotes, callouts, dividers and tables. Inline styles include links, bold, italics, strikethrough, underline, highlights and inline code.
 
-1. Install dependencies
+- **Notion** mounts long pages in sections. The extension scans overlapping windows from the top, merges blocks using `data-block-id` and restores your scroll position. The page may scroll briefly when the drawer opens or refreshes.
+- **Feishu and Lark** provide structured blocks on some pages. When data is missing, the extension collects visible blocks while scrolling and reconciles text and images by block ID and source position. Without stable IDs it falls back to ordered matching, which can be affected by dynamic reordering.
+
+If content is missing, check the loaded directory, reload the extension and refresh the document. Inspect repeated paragraphs, images between paragraphs, tables sharing headers and the end of long documents. See the [historical troubleshooting notes](./docs/version-consolidation.md).
+
+The first preview may use a snapshot from the initial Feishu page load. After editing, use the refresh control to read the current document. Blocks that never load may be missing.
+
+## Development and verification
 
 ```bash
-npm install
-```
-
-2. Build the extension
-
-```bash
-npm run build
-```
-
-3. Load the extension in Chrome
-
-- Open `chrome://extensions`
-- Enable `Developer mode`
-- Click `Load unpacked`
-- On this development machine, select `/Users/andrewwong/dev/ClaudeCode/Notion-Plugin`; on other machines, select your own project directory
-- Keep only this extension copy enabled. `/Users/andrewwong/Documents/ClaudeCode/Notion-Plugin` is retained as the old copy and should no longer be loaded or used for development
-- After rebuilding, reload the extension in Chrome, then refresh any open Notion / Feishu pages
-
-4. Usage
-
-- Navigate to any Notion (`https://www.notion.so/*`, `https://app.notion.com/*`) or Feishu (`https://*.feishu.cn/docx/*`, `https://*.feishu.cn/wiki/*`) page
-- Click the extension icon to open the side drawer
-- Choose theme / font / font size
-- Use as needed:
-  - `Copy as WeChat format`
-  - `Copy as Markdown`
-  - `Translate`
-  - `Smart Formatting`
-  - `Smart Illustrations`
-  - `Settings`
-
-5. Using Translation
-
-- Click `Settings` in the top-right corner
-- Enter your OpenAI `API Key`
-- Select model and translation parameters
-- Return to the drawer and click `Translate`
-- Switch between `Original / Translated` and `WeChat / Markdown` views
-
-## Development
-
-Use `/Users/andrewwong/dev/ClaudeCode/Notion-Plugin` as the sole development directory on this machine. The consolidated local version is `1.2.1`; see the [consolidation record](./docs/version-consolidation.md) for the separate local and remote states.
-
-```bash
-npm run dev            # Watch mode
+npm run dev            # Rebuild on changes
 npm test               # All regression tests
 npm run test:layout    # Formatting rule tests
 npm run test:coverage  # Compiled test bundle coverage
@@ -144,10 +76,6 @@ npm run typecheck      # TypeScript type checking
 npm run build          # Production build
 ```
 
-The test entry point, `scripts/test.mjs`, uses the existing esbuild dependency to compile TypeScript tests into a temporary directory and runs them with Node's built-in test runner. No additional test dependency is required. Coverage measures compiled bundles, not source-level or whole-product coverage.
+Model lists live in [translation-models.json](./src/translation-models.json) and [image-models.json](./src/image-models.json). Find the translation, formatting and illustration templates in [src/prompts](./src/prompts/). Rebuild and reload after editing them.
 
-## Notes
-
-- Supports Notion web (including `https://www.notion.so/*` and `https://app.notion.com/*`) and Feishu / Lark documents (`https://*.feishu.cn/docx/*`, `https://*.feishu.cn/wiki/*`).
-- Translation and illustration generation use the configured OpenAI or compatible endpoint.
-- If Notion's or Feishu's DOM structure changes, some block extraction rules may need updating.
+[scripts/test.mjs](./scripts/test.mjs) bundles tests with esbuild and runs them with Node's built-in test runner. Coverage measures the compiled test bundles. Automated checks use synthetic documents and simulated model responses. The complete 1.3 workflow has yet to be verified with real Notion or Feishu accounts, paid models or a saved WeChat draft. Before publishing, check light mode, dark mode and enlarged text in WeChat on iOS and Android.

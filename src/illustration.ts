@@ -1,4 +1,4 @@
-import { applyFormattingWithAnchors, type FormattingOperation } from "./formatting";
+import { applyFormattingWithAnchors, type FormattingBlockSummary, type FormattingOperation } from "./formatting";
 import { DEFAULT_IMAGE_MODEL, DEFAULT_TRANSLATION_MODEL, IMAGE_MODELS } from "./translation-config";
 import type { Block, Doc, ImageBlock } from "./types";
 
@@ -7,13 +7,15 @@ export const ILLUSTRATION_PORT_NAME = "illustration";
 
 export const MAX_ILLUSTRATIONS_LIMIT = 4;
 
-export type IllustrationState = "idle" | "illustrating" | "success" | "error" | "stale";
+export type IllustrationState = "idle" | "illustrating" | "planned" | "success" | "error" | "stale";
 export type IllustrationStep = "prepare" | "plan" | "generate" | "apply";
 
 // AI 规划阶段输出：在某块后配一张图 + 英文图像描述（不含正文文字）
 export type IllustrationPlanItem = {
   afterBlockId: string;
   prompt: string;
+  alt?: string;
+  purpose?: string;
 };
 
 // 生图完成后的配图项：data URI + 替代文本
@@ -21,6 +23,7 @@ export type IllustrationItem = {
   afterBlockId: string;
   dataUri: string;
   alt: string;
+  prompt?: string;
 };
 
 export type IllustrationSettings = {
@@ -29,7 +32,7 @@ export type IllustrationSettings = {
   planningModel: string;  // 规划阶段：分析文章、决定配图位置，需要语言模型
   model: string;          // 生图阶段：调用图片生成接口（如 gpt-image-2）
   maxImages: number;
-  // 用户自定义生图风格提示词（拼到固定极简风之后、主题描述之前）
+  // 默认风格跟随文章主题。用户指定风格时以用户为准。
   stylePrompt: string;
 };
 
@@ -37,7 +40,10 @@ export type IllustrationJobRequest = {
   jobId: string;
   sourceHash: string;
   doc: Doc;
-  settings: IllustrationSettings;
+  settings: Partial<IllustrationSettings> & { signature?: string };
+  themeId?: string;
+  // 缺省时仅规划。生成时只传用户确认过的条目，单图重生也走此路径。
+  plan?: IllustrationPlanItem[];
 };
 
 export type IllustrationPortClientMessage =
@@ -49,7 +55,8 @@ export type IllustrationPortClientMessage =
 export type IllustrationBackgroundState = {
   jobId: string;
   sourceHash: string;
-  status: "illustrating" | "success" | "error";
+  status: "illustrating" | "planned" | "success" | "error";
+  plan?: IllustrationPlanItem[];
   step?: IllustrationStep;
   label?: string;
   detail?: string;
@@ -62,6 +69,7 @@ export type IllustrationBackgroundState = {
 
 export type IllustrationPortServerMessage =
   | { type: "illustration/state"; state: IllustrationBackgroundState | null }
+  | { type: "illustration/plan"; jobId: string; plan: IllustrationPlanItem[] }
   | {
       type: "illustration/progress";
       jobId: string;
@@ -79,11 +87,67 @@ export type IllustrationPortServerMessage =
     }
   | { type: "illustration/error"; jobId: string; message: string };
 
-// 配图风格提示词默认值（英文效果最佳）；拼在内置极简风基底之后，用户留空时回退到它
+// 保留历史默认值，已保存的默认设置也可随文章主题调整风格。
 export const DEFAULT_ILLUSTRATION_STYLE_PROMPT =
   "editorial magazine illustration, soft gradient lighting, " +
   "subtle paper grain texture, harmonious palette of two or three colors, " +
   "one clear focal subject, modern and calm mood";
+
+const themeStyles = new Map([
+  ["apple", "Clean editorial still life, airy white space, soft daylight, quiet neutral tones"],
+  ["magazine", "Editorial print collage, expressive cut paper shapes, rich tonal contrast, subtle halftone grain"],
+  ["tech", "Precise technical illustration, fine blue lines, white ground, clear spatial relationships"],
+  ["paper", "Restrained ink and watercolor on warm ivory paper, delicate brushwork, natural daylight"],
+  ["vivid", "Playful hand-drawn editorial illustration with expressive dark lines and bright marker accents"],
+  ["mist", "Calm editorial illustration, layered mist blue shapes, muted slate details, diffuse light"],
+  ["bauhaus", "Geometric screen print, simple primary shapes, bold red, yellow and deep blue accents"],
+  ["swiss", "Asymmetric Swiss editorial composition, black and white with one red accent, generous margins"]
+]);
+
+export const resolveIllustrationStyle = (stylePrompt: string, themeId?: string): string => {
+  const style = stylePrompt.trim();
+  if (style && style !== DEFAULT_ILLUSTRATION_STYLE_PROMPT) return style;
+  return themeStyles.get(themeId ?? "") ?? DEFAULT_ILLUSTRATION_STYLE_PROMPT;
+};
+
+export const canIllustrate = (inputs: FormattingBlockSummary[], index: number): boolean => {
+  const block = inputs[index];
+  return (block?.type === "paragraph" || block?.type === "heading") && Boolean(block.text.trim()) &&
+    inputs[index - 1]?.type !== "image" && inputs[index + 1]?.type !== "image";
+};
+
+const briefText = (value: unknown, limit: number) => typeof value === "string"
+  ? Array.from(value.trim().replace(/\s+/g, " ")).slice(0, limit).join("")
+  : "";
+
+// 规划结果和用户确认后的生成请求都先校验，再占用生图额度。
+export const normalizeIllustrationPlan = (
+  value: unknown,
+  inputs: FormattingBlockSummary[],
+  maxImages: number
+): IllustrationPlanItem[] => {
+  if (!Array.isArray(value) || !Number.isFinite(maxImages)) return [];
+  const positions = new Map(inputs.map(({ blockId }, index) => [blockId, index]));
+  const used = new Set<number>();
+  const scenes = new Set<string>();
+  const plan: IllustrationPlanItem[] = [];
+  for (const item of value) {
+    if (plan.length >= Math.min(MAX_ILLUSTRATIONS_LIMIT, Math.floor(maxImages))) break;
+    if (!item || typeof item.prompt !== "string") continue;
+    const index = positions.get(item.afterBlockId);
+    if (index === undefined || !canIllustrate(inputs, index)) continue;
+    if (used.has(index) || used.has(index - 1) || used.has(index + 1)) continue;
+    const prompt = item.prompt.trim();
+    const scene = prompt.toLowerCase().replace(/\s+/g, " ");
+    if (!prompt || scenes.has(scene)) continue;
+    used.add(index);
+    scenes.add(scene);
+    const alt = typeof item.alt === "string" && item.alt.trim() !== prompt ? briefText(item.alt, 48) : "";
+    const purpose = briefText(item.purpose, 60);
+    plan.push({ afterBlockId: item.afterBlockId, prompt, alt: alt || "配图", ...(purpose ? { purpose } : {}) });
+  }
+  return plan.sort((a, b) => positions.get(a.afterBlockId)! - positions.get(b.afterBlockId)!);
+};
 
 export const DEFAULT_ILLUSTRATION_SETTINGS: IllustrationSettings = {
   apiKey: "",
@@ -132,7 +196,7 @@ const djb2 = (input: string): string => {
 
 // 缓存键用（剔除 apiKey）
 export const hashIllustration = (settings: IllustrationSettings): string =>
-  `ill_${djb2(JSON.stringify({ ...settings, apiKey: "" }))}`;
+  `ill_v2_${djb2(JSON.stringify({ ...settings, apiKey: "" }))}`;
 
 const indexOfBlockId = (id: string, length: number): number => {
   const match = /^blk_(\d+)$/.exec(id);

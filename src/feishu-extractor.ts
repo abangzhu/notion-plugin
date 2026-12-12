@@ -1,3 +1,4 @@
+import { collectVirtualizedItems } from "./virtual-scroll";
 import type { Block, Doc, Inline, ListBlock, ListItem, TableBlock, TableCell, TableRow } from "./types";
 
 // ─── Feishu data types ────────────────────────────────────────────────────────
@@ -108,6 +109,12 @@ const extractInlinesFromNode = (node: Node): Inline[] => {
     const href = (node as HTMLAnchorElement).href;
     const text = node.textContent ?? "";
     return text ? [{ type: "link", content: text, href }] : [];
+  }
+
+  // A formatting wrapper around a link or code span must not flatten its
+  // interactive or verbatim content into text.
+  if (node.querySelector("a[href], code, .inline-code")) {
+    return extractInlinesFromNodes(Array.from(node.childNodes));
   }
 
   if (isInlineCodeEl(node)) {
@@ -317,7 +324,8 @@ const extractBlock = (blockEl: HTMLElement): Block | null => {
       // Deduplicate: sticky header row may appear in both tables
       const seen = new Set<string>();
       const uniqueTrs = allTrs.filter((tr) => {
-        const key = tr.getAttribute("data-index") ?? tr.textContent ?? "";
+        const key = tr.getAttribute("data-index");
+        if (!key) return true;
         if (seen.has(key)) return false;
         seen.add(key);
         return true;
@@ -499,11 +507,11 @@ const parseAttributedText = (blockData: FeishuBlockData): Inline[] => {
   if (!textData) return [];
 
   const { apool, initialAttributedTexts } = textData;
-  const attribStr = initialAttributedTexts.attribs["0"] ?? "";
-  const textStr = initialAttributedTexts.text["0"] ?? "";
+  const attribStr = initialAttributedTexts?.attribs?.["0"] ?? "";
+  const textStr = initialAttributedTexts?.text?.["0"] ?? "";
   if (!textStr) return [];
 
-  const numToAttrib = apool.numToAttrib;
+  const numToAttrib = apool?.numToAttrib ?? {};
   // Etherpad changeset format: *N = activate attrib N, |N+X = insert X chars containing N newlines, +X = insert X chars (base36)
   const regex = /(\*([0-9a-z]+))|(\|([0-9a-z]+))?\+([0-9a-z]+)/g;
 
@@ -601,6 +609,9 @@ const parseAttributedText = (blockData: FeishuBlockData): Inline[] => {
     }
   }
 
+  // Some bridge snapshots have a text value but only partial attribution.
+  const tail = textStr.slice(textPos).replace(/\n$/, "");
+  if (tail) inlines.push({ type: "text", content: tail });
   return inlines;
 };
 
@@ -728,97 +739,65 @@ const extractBlockFromData = (
 };
 
 const BRIDGE_ELEMENT_ID = "__feishu_block_map__";
+// DATA is a load-time snapshot. Once a user re-reads this document, reopening
+// the drawer must not silently switch back to the superseded snapshot.
+const refreshedDocuments = new WeakSet<Document>();
 
-const getFeishuPageData = (): BlockMap | null => {
-  // Strategy 1: Read from MAIN world bridge element (CSP-safe)
+// Local edits can predate the first drawer open. Observe the edit event only,
+// never the text. The next extraction will use the current document order.
+export const observeFeishuEdits = () => {
+  const onEdit = (event:Event) => {
+    const target = event.target;
+    if (!event.isTrusted || !(target instanceof HTMLElement) || !target.isContentEditable) return;
+    refreshedDocuments.add(document);
+    document.removeEventListener("input",onEdit,true);
+  };
+  document.addEventListener("input",onEdit,true);
+};
+
+const getFeishuPageData = (refresh: boolean): BlockMap | null => {
+  if (refresh) refreshedDocuments.add(document);
+  if (refreshedDocuments.has(document)) return null;
   const bridgeEl = document.getElementById(BRIDGE_ELEMENT_ID);
-  if (bridgeEl?.textContent) {
-    try {
-      const blockMap = JSON.parse(bridgeEl.textContent) as BlockMap;
-      if (blockMap && Object.keys(blockMap).length > 0) return blockMap;
-    } catch { /* fall through to strategy 2 */ }
+  // DATA may still describe the previous SPA route. Never read it again as a
+  // fallback if the bridge is absent, invalid, or belongs to another page.
+  if (!bridgeEl?.textContent || bridgeEl.dataset?.pagePath !== window.location.pathname) return null;
+  try {
+    const blockMap = JSON.parse(bridgeEl.textContent) as BlockMap;
+    return blockMap && Object.keys(blockMap).length ? blockMap : null;
+  } catch {
+    return null;
   }
-
-  // Strategy 2: Inline script injection (legacy fallback, may fail if CSP blocks inline scripts)
-  const script = document.createElement("script");
-  script.textContent = `
-    (() => {
-      const data = window.DATA?.clientVars?.data;
-      if (data?.block_map) {
-        document.dispatchEvent(new CustomEvent("__feishu_data__", {
-          detail: JSON.stringify(data.block_map)
-        }));
-      }
-    })();
-  `;
-
-  let blockMap: BlockMap | null = null;
-  const handler = (e: Event) => {
-    try {
-      blockMap = JSON.parse((e as CustomEvent).detail);
-    } catch { /* ignore */ }
-  };
-
-  document.addEventListener("__feishu_data__", handler);
-  document.documentElement.appendChild(script);
-  script.remove();
-  document.removeEventListener("__feishu_data__", handler);
-
-  return blockMap;
 };
 
-type DataExtractionResult = {
-  doc: Doc;
-  hasMissingBlocks: boolean;
-  hasDroppedBlocks: boolean;
-};
+// Preserve one slot per source block until the bridge and DOM have been
+// reconciled. Premature list/code merging destroys anchors for missing images.
+type SourceSlot = { id: string; block: Block | null };
+type DomSlot = { sourceId?: string; block: Block };
 
-const extractDocFromFeishuData = (): DataExtractionResult | null => {
-  const blockMap = getFeishuPageData();
+const extractDocFromFeishuData = (refresh: boolean) => {
+  const blockMap = getFeishuPageData(refresh);
   if (!blockMap) return null;
-  const pageBlock = Object.values(blockMap).find((b) => b.data.type === "page");
-  if (!pageBlock?.data.children) return null;
+  const page = Object.values(blockMap).find((entry) => entry?.data?.type === "page")?.data;
+  if (!page?.children) return null;
 
-  const childIds = pageBlock.data.children;
-  const hasMissingBlocks = childIds.some((id) => !blockMap[id]);
-
-  // Types that already consume their own children internally
-  const childrenConsumedTypes = new Set(["quote_container", "table"]);
-  let droppedCount = 0;
-
-  const extractBlocksRecursive = (
-    ids: string[],
-    map: BlockMap
-  ): Block[] => {
-    const result: Block[] = [];
+  const slots: SourceSlot[] = [];
+  const visited = new Set<string>();
+  const walk = (ids: string[]) => {
     for (const id of ids) {
-      const data = map[id]?.data;
-      if (!data) { droppedCount++; continue; }
-      const block = extractBlockFromData(data, map);
-      if (block) {
-        result.push(block);
-      }
-      // Recurse into children for types that don't consume them internally
-      if (data.children?.length && !childrenConsumedTypes.has(data.type)) {
-        result.push(...extractBlocksRecursive(data.children, map));
-      } else if (!block) {
-        // No children and extraction failed → truly dropped block
-        droppedCount++;
-      }
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const data = blockMap[id]?.data;
+      const block = extractBlockFromData(data, blockMap);
+      const children = data?.children ?? [];
+      const descend = children.length && data?.type !== "quote_container" && data?.type !== "table";
+      if (block || !descend) slots.push({ id, block });
+      if (descend) walk(children);
     }
-    return result;
   };
-
-  const blocks = extractBlocksRecursive(childIds, blockMap);
-  const hasDroppedBlocks = droppedCount > 0;
-
-  const title = pageBlock.data.text?.initialAttributedTexts?.text?.["0"]?.trim();
-
-  return {
-    doc: { title, blocks: mergeAdjacentCodeBlocks(mergeAdjacentLists(blocks)) },
-    hasMissingBlocks,
-    hasDroppedBlocks,
-  };
+  walk(page.children);
+  const title = page.text?.initialAttributedTexts?.text?.["0"]?.trim();
+  return { title, slots };
 };
 
 // ─── Scroll-based accumulation (virtual scrolling workaround) ────────────────
@@ -835,7 +814,7 @@ const hashBlock = (block: Block): string => {
     case "paragraph":
       return `p:${block.children.map((i) => normalizeForHash(i.content)).join("")}`;
     case "code":
-      return `code:${normalizeForHash(block.code).substring(0, 200)}`;
+      return `code:${normalizeForHash(block.code)}`;
     case "list":
       return `list:${block.ordered}:${block.items.map((i) => i.children.map((c) => normalizeForHash(c.content)).join("")).join("|")}`;
     case "quote":
@@ -864,7 +843,7 @@ const hashBlock = (block: Block): string => {
 const findScrollContainer = (root: Element): Element => {
   let el: Element | null = root;
   while (el && el !== document.documentElement) {
-    if (el.scrollHeight > el.clientHeight + 10) return el;
+    if (el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 10) return el;
     el = el.parentElement;
   }
   return document.documentElement;
@@ -875,16 +854,20 @@ const ensureTableRowsRendered = async (tableBlockEl: HTMLElement): Promise<void>
     '.table-scroll-container, .table-body-container, [class*="virtual-scroll"], [class*="scroll-container"]'
   );
   const target = scrollContainer ?? tableBlockEl;
-  if (target.scrollHeight <= target.clientHeight + 10) return;
+  if (!target.clientHeight || target.scrollHeight <= target.clientHeight + 10) return;
 
   const saved = target.scrollTop;
-  let last = -1;
-  while (target.scrollTop !== last) {
-    last = target.scrollTop;
-    target.scrollTop += target.clientHeight * 0.8;
-    await delay(150);
+  try {
+    for (let step = 0; step < 500; step++) {
+      const last = target.scrollTop;
+      if (last + target.clientHeight >= target.scrollHeight) break;
+      target.scrollTop += target.clientHeight * 0.8;
+      await delay(150);
+      if (target.scrollTop === last) break;
+    }
+  } finally {
+    target.scrollTop = saved;
   }
-  target.scrollTop = saved;
   await delay(100);
 };
 
@@ -896,125 +879,134 @@ const tableContentScore = (block: Block): number => {
   );
 };
 
-const scrollAndAccumulateBlocks = async (root: Element): Promise<Block[]> => {
-  const container = findScrollContainer(root);
-  const savedScrollTop = container.scrollTop;
-  const allBlocks: Block[] = [];
-  const seenHashes = new Set<string>();
-  const tableHashToIndex = new Map<string, number>();
+const preferCurrentBlock = (existing: Block, candidate: Block): Block =>
+  existing.type === "table" && candidate.type === "table" && tableContentScore(existing) > tableContentScore(candidate)
+    ? existing
+    : candidate;
 
-  container.scrollTop = 0;
-  await delay(300);
-
-  let lastScrollTop = -1;
-
-  while (true) {
-    // Pre-scroll any table containers to force virtual rows to render
-    const tableEls = Array.from(root.querySelectorAll<HTMLElement>('.block[data-block-type="table"]'));
-    for (const tableEl of tableEls) {
-      await ensureTableRowsRendered(tableEl);
-    }
-
-    const visibleBlocks = getBlockElements(root)
-      .map((el) => {
-        try { return extractBlock(el); }
-        catch { return null; }
-      })
-      .filter((b): b is Block => Boolean(b));
-
-    for (const block of visibleBlocks) {
-      const hash = hashBlock(block);
-      if (!seenHashes.has(hash)) {
-        seenHashes.add(hash);
-        allBlocks.push(block);
-        if (block.type === "table") {
-          tableHashToIndex.set(hash, allBlocks.length - 1);
-        }
-      } else if (block.type === "table") {
-        // Replace with more complete version if this scroll pass rendered more rows
-        const idx = tableHashToIndex.get(hash);
-        if (idx !== undefined && tableContentScore(block) > tableContentScore(allBlocks[idx])) {
-          allBlocks[idx] = block;
-        }
-      }
-    }
-
-    const scrollStep = container.clientHeight * 0.7;
-    container.scrollTop += scrollStep;
-    await delay(300);
-
-    if (container.scrollTop === lastScrollTop) break;
-    lastScrollTop = container.scrollTop;
-  }
-
-  container.scrollTop = savedScrollTop;
-  return allBlocks;
+const getSourceId = (element: HTMLElement): string | undefined => {
+  const wrapper = element.parentElement;
+  const own = element.getAttribute("data-block-id") || element.getAttribute("data-record-id");
+  if (own) return own;
+  if (!wrapper?.classList?.contains("render-unit-wrapper")) return undefined;
+  return wrapper.getAttribute("data-block-id") || wrapper.getAttribute("data-record-id") || undefined;
 };
 
-// ─── Main export ────────────────────────────────────────────────────────────────
+const readFeishuTitle = (): string | undefined => {
+  const title = document.querySelector<HTMLElement>("h1.page-block-content .text-editor .ace-line") ??
+    document.querySelector<HTMLElement>("h1.page-block-content .text-editor");
+  // An empty mounted title was cleared by the author. An unmounted title can
+  // still be found when the virtualized viewport returns to the beginning.
+  return title ? stripInvisibleChars(title.textContent ?? "").trim() : undefined;
+};
 
-export const extractDocFromFeishu = async (): Promise<Doc> => {
-  // Prefer data-based extraction (complete document, bypasses virtual scrolling)
-  const dataResult = extractDocFromFeishuData();
+const scrollAndAccumulateBlocks = async (root: Element) => {
+  let title = readFeishuTitle();
+  const pagePath = window.location.pathname;
+  const assertCurrentPage = () => {
+    if (window.location.pathname !== pagePath || root !== getFeishuRoot()) {
+      throw new Error("飞书页面已切换，请重新刷新预览");
+    }
+  };
+  const container = findScrollContainer(root);
+  const previousBlocks = new Map<string, Block>();
+  const rows = await collectVirtualizedItems({
+    getScrollTop: () => container.scrollTop,
+    getViewportSize: () => container.clientHeight,
+    getTotalSize: () => container.scrollHeight,
+    scrollTo: (value) => { container.scrollTop = value; },
+    waitForContent: async () => {
+      await delay(300);
+      assertCurrentPage();
+      const tables = root.querySelectorAll<HTMLElement>('.block[data-block-type="table"]');
+      for (const table of Array.from(tables)) await ensureTableRowsRendered(table);
+    },
+    readItems: () => {
+      assertCurrentPage();
+      title = readFeishuTitle() ?? title;
+      const occurrences = new Map<number, number>();
+      return getBlockElements(root).map((el) => {
+        const sourceId = getSourceId(el);
+        // Anonymous wiki blocks are identified by their document position,
+        // not their text. Equal paragraphs and dividers are legitimate.
+        const top = Math.round((el.getBoundingClientRect?.().top ?? 0) + container.scrollTop);
+        const occurrence = occurrences.get(top) ?? 0;
+        occurrences.set(top, occurrence + 1);
+        const id = sourceId ? `source:${sourceId}` : `position:${top}:${occurrence}`;
+        const previous = previousBlocks.get(id);
+        const candidate = extractBlock(el);
+        const block = previous && candidate ? preferCurrentBlock(previous, candidate) : previous ?? candidate;
+        if (block) previousBlocks.set(id, block);
+        return { id, sourceId, block, top };
+      });
+    }
+  }, { stepRatio: 0.7 });
+  assertCurrentPage();
+  const dom = rows.sort((a, b) => a.top - b.top)
+    .flatMap(({ sourceId, block }) => block ? [{ sourceId, block }] : []);
+  return { dom, title };
+};
 
-  if (dataResult && dataResult.doc.blocks.length > 0 && !dataResult.hasMissingBlocks && !dataResult.hasDroppedBlocks) {
-    return dataResult.doc;
+// Explicit IDs take precedence. For wiki DOM with no shared IDs, align
+// occurrences in order; an anonymous match consumes exactly one source slot.
+const reconcileBlocks = (slots: SourceSlot[], dom: DomSlot[]): Block[] => {
+  if (!slots.length) return dom.map(({ block }) => block);
+  const indices = new Map(slots.map(({ id }, index) => [id, index]));
+  const sharedIds = new Set(dom.flatMap(({ sourceId }) =>
+    sourceId && indices.has(sourceId) ? [sourceId] : []
+  ));
+  const byContent = new Map<string, number[]>();
+  for (let i = slots.length - 1; i >= 0; i--) {
+    const block = slots[i].block;
+    if (!block || sharedIds.has(slots[i].id)) continue;
+    const key = hashBlock(block);
+    const positions = byContent.get(key) ?? [];
+    positions.push(i);
+    byContent.set(key, positions);
   }
 
-  // Scroll-based extraction for fallback or supplement
-  const root = getFeishuRoot();
-  const scrollBlocks = await scrollAndAccumulateBlocks(root);
-
-  if (dataResult && dataResult.doc.blocks.length > 0) {
-    // Upgrade incomplete tables: scroll version may have more rows due to ensureTableRowsRendered
-    const dataBlocks = [...dataResult.doc.blocks];
-    const dataTableMap = new Map<string, number>();
-    for (let i = 0; i < dataBlocks.length; i++) {
-      if (dataBlocks[i].type === "table") {
-        dataTableMap.set(hashBlock(dataBlocks[i]), i);
-      }
+  const result: Block[] = [];
+  let pending: Block[] = [];
+  let cursor = 0;
+  const flush = (end: number) => {
+    let consumed = 0;
+    while (cursor < end) {
+      const block = slots[cursor++].block;
+      if (block) result.push(block);
+      else if (consumed < pending.length) result.push(pending[consumed++]);
     }
-    for (const scrollBlock of scrollBlocks) {
-      if (scrollBlock.type !== "table") continue;
-      const h = hashBlock(scrollBlock);
-      const idx = dataTableMap.get(h);
-      if (idx !== undefined && tableContentScore(scrollBlock) > tableContentScore(dataBlocks[idx])) {
-        dataBlocks[idx] = scrollBlock;
-      }
+    result.push(...pending.slice(consumed));
+    pending = [];
+  };
+  for (const { sourceId, block } of dom) {
+    let index = sourceId ? indices.get(sourceId) : undefined;
+    if (!sourceId || !sharedIds.size) {
+      const matches = byContent.get(hashBlock(block));
+      while (matches?.length && matches[matches.length - 1] < cursor) matches.pop();
+      index = matches?.pop();
     }
-
-    // Data extraction had missing blocks — append only tail blocks from scroll results
-    const dataHashes = new Set(dataBlocks.map(hashBlock));
-
-    // Find scroll position matching the last data block, then take only blocks after it
-    const lastDataHash = hashBlock(dataBlocks[dataBlocks.length - 1]);
-    let tailStartIdx = -1;
-    for (let i = scrollBlocks.length - 1; i >= 0; i--) {
-      if (hashBlock(scrollBlocks[i]) === lastDataHash) {
-        tailStartIdx = i + 1;
-        break;
-      }
+    if (index === undefined) {
+      pending.push(block);
+    } else if (index >= cursor) {
+      flush(index);
+      const existing = slots[cursor++].block;
+      result.push(existing ? preferCurrentBlock(existing, block) : block);
     }
-
-    // If match found, only take tail; otherwise fall back to full hash filtering
-    const candidates = tailStartIdx >= 0
-      ? scrollBlocks.slice(tailStartIdx)
-      : scrollBlocks;
-    const supplementBlocks = candidates.filter((b) => !dataHashes.has(hashBlock(b)));
-
-    if (supplementBlocks.length > 0) {
-      const combined = [...dataBlocks, ...supplementBlocks];
-      return { ...dataResult.doc, blocks: mergeAdjacentCodeBlocks(mergeAdjacentLists(combined)) };
-    }
-    return { ...dataResult.doc, blocks: dataBlocks };
   }
+  flush(slots.length);
+  return result;
+};
 
-  // Pure scroll-based fallback
-  const mergedBlocks = mergeAdjacentCodeBlocks(mergeAdjacentLists(scrollBlocks));
-  const titleEl = document.querySelector<HTMLElement>(
-    "h1.page-block-content .text-editor .ace-line"
-  );
-  const title = titleEl?.textContent?.trim() || undefined;
-
-  return { title, blocks: mergedBlocks };
+export const extractDocFromFeishu = async ({ refresh = false }: { refresh?: boolean } = {}): Promise<Doc> => {
+  // For an explicit refresh the DOM determines both membership and order.
+  // Overlaying edits onto DATA would reinsert deleted blocks and undo moves.
+  const data = extractDocFromFeishuData(refresh);
+  const slots = data?.slots ?? [];
+  const needsDom = !slots.length || slots.some(({ block }) => !block);
+  const scan = needsDom ? await scrollAndAccumulateBlocks(getFeishuRoot()) : null;
+  const blocks = scan
+    ? reconcileBlocks(slots, scan.dom)
+    : slots.flatMap(({ block }) => block ? [block] : []);
+  const title = (readFeishuTitle() ?? scan?.title ?? data?.title) || undefined;
+  return { title, blocks: mergeAdjacentCodeBlocks(mergeAdjacentLists(blocks)) };
 };

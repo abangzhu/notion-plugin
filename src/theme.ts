@@ -1,4 +1,5 @@
 import { THEME_SKINS, type ThemeSkin } from "./theme-skins";
+import { THEME_PRESETS } from "./theme-presets";
 
 export type ThemeColors = {
   text: string;
@@ -59,7 +60,13 @@ export type StyleTokens = {
 };
 
 export type RenderOptions = {
+  // 空串继承微信阅读端的字体，避免导出空的 font-family 声明。
   fontStack: string;
+  emphasisStyle?: "theme" | "weight" | "marker";
+  headingFont?: "native" | "theme" | "serif";
+  includeTitle?: boolean;
+  tableLayout?: "auto" | "original" | "transpose" | "records";
+  previewAnchors?: boolean;
   colors: ThemeColors;
   typography: Typography;
   themeId?: string;
@@ -98,7 +105,7 @@ export const DEFAULT_STYLE_TOKENS: StyleTokens = {
   radiusMd: "6px",
   codeMargin: "16px 0",
   accentOnBold: false,
-  showTitleHeader: false,
+  showTitleHeader: true,
   quoteVariant: "default",
   headings: {
     h1: { decoration: "none", scale: 1.6, lineHeight: "1.5", marginTopEm: 1.6, marginBottomEm: 0.9 },
@@ -108,7 +115,10 @@ export const DEFAULT_STYLE_TOKENS: StyleTokens = {
 };
 
 export const DEFAULT_RENDER_OPTIONS: RenderOptions = {
-  fontStack: FONT_STACK_DEFAULT,
+  fontStack: "",
+  headingFont: "theme",
+  includeTitle: true,
+  tableLayout: "auto",
   colors: DEFAULT_COLORS,
   typography: DEFAULT_TYPO,
   themeId: "default",
@@ -139,30 +149,6 @@ export type CodeHighlightColors = {
   punctuation: string;
 };
 
-const CODE_COLORS_DARK: CodeHighlightColors = {
-  keyword: "#ff7b72",
-  builtIn: "#79c0ff",
-  type: "#ffa657",
-  literal: "#79c0ff",
-  number: "#79c0ff",
-  string: "#a5d6ff",
-  regexp: "#7ee787",
-  symbol: "#ffa657",
-  variable: "#ffa657",
-  function: "#d2a8ff",
-  params: "#c9d1d9",
-  comment: "#8b949e",
-  doctag: "#8b949e",
-  meta: "#79c0ff",
-  attr: "#79c0ff",
-  tag: "#7ee787",
-  property: "#79c0ff",
-  addition: "#aff5b4",
-  deletion: "#ffa198",
-  operator: "#ff7b72",
-  punctuation: "#c9d1d9"
-};
-
 const CODE_COLORS_LIGHT: CodeHighlightColors = {
   keyword: "#cf222e",
   builtIn: "#0550ae",
@@ -187,30 +173,29 @@ const CODE_COLORS_LIGHT: CodeHighlightColors = {
   punctuation: "#24292f"
 };
 
-export const getCodeHighlightColors = (themeId?: string): CodeHighlightColors =>
-  THEME_SKINS[themeId ?? ""]?.code === "light" ||
-  themeId === "red" ||
-  themeId === "notion" ||
-  themeId === "matcha" ||
-  themeId === "academia" ||
-  themeId === "bento"
-    ? CODE_COLORS_LIGHT
-    : CODE_COLORS_DARK;
+export const getCodeHighlightColors = (): CodeHighlightColors => CODE_COLORS_LIGHT;
 
 // 行高统一 >=1.5：低于此值粗体大字标题在多行换行时容易出现视觉重叠（微信排版检测也会对此报警）
-const MODERN_HEADINGS: HeadingStyleScale = {
-  h1: { decoration: "none", scale: 1.9, lineHeight: "1.5", marginTopEm: 2.5, marginBottomEm: 1.1, weight: "700" },
-  h2: { decoration: "none", scale: 1.4, lineHeight: "1.5", marginTopEm: 2.2, marginBottomEm: 0.8, weight: "600" },
-  h3: { decoration: "none", scale: 1.13, lineHeight: "1.5", marginTopEm: 1.6, marginBottomEm: 0.6, weight: "600" }
+const modernHeadings = (id: string): HeadingStyleScale => {
+  const [body, title, chapter, subhead] =
+    id === "magazine" || id === "paper" ? [17, 29, 23, 19] :
+    id === "tech" ? [16, 26, 20, 17] :
+    id === "bauhaus" || id === "swiss" ? [16, 30, 23, 18] :
+    [16, 28, 21, 18];
+  return {
+    h1: { decoration: "none", scale: title / body, lineHeight: "1.5", marginTopEm: 2, marginBottomEm: 1.1, weight: "700" },
+    h2: { decoration: "none", scale: chapter / body, lineHeight: "1.5", marginTopEm: 2, marginBottomEm: 0.8 },
+    h3: { decoration: "none", scale: subhead / body, lineHeight: "1.5", marginTopEm: 1.5, marginBottomEm: 0.6 }
+  };
 };
 const MODERN_STYLE: Partial<StyleTokens> = {
   radiusSm: "4px", radiusMd: "12px", codeMargin: "24px 0",
-  showTitleHeader: true, quoteVariant: "default", accentOnBold: false, headings: MODERN_HEADINGS
+  quoteVariant: "default", accentOnBold: false
 };
 
 const skinned = (id: string): Partial<StyleTokens> => {
   const skin = THEME_SKINS[id];
-  return { ...MODERN_STYLE, radiusMd: skin.radius, calloutBg: skin.tint, skin };
+  return { ...MODERN_STYLE, headings: modernHeadings(id), radiusMd: skin.radius, calloutBg: skin.tint, skin };
 };
 
 // 各主题对默认 token 的覆盖。
@@ -220,8 +205,6 @@ const skinned = (id: string): Partial<StyleTokens> => {
 export const STYLE_TOKENS_BY_THEME: Record<string, Partial<StyleTokens>> = {
   ...Object.fromEntries(Object.keys(THEME_SKINS).map((id) => [id, skinned(id)])),
   notion: { calloutBg: "#f1f0ec" },
-  academia: { showTitleHeader: true },
-  bento: { showTitleHeader: true },
   red: {
     quoteVariant: "card",
     headings: {
@@ -268,11 +251,18 @@ export const mergeStyleTokens = (themeId?: string, override?: Partial<StyleToken
 export const mergeRenderOptions = (overrides?: Partial<RenderOptions>): RenderOptions => {
   if (!overrides) return DEFAULT_RENDER_OPTIONS;
   const themeId = overrides.themeId ?? DEFAULT_RENDER_OPTIONS.themeId;
+  const preset = THEME_PRESETS.find((entry) => entry.id === themeId);
+  const style = mergeStyleTokens(themeId, overrides.style);
   return {
     fontStack: overrides.fontStack ?? DEFAULT_RENDER_OPTIONS.fontStack,
-    colors: { ...DEFAULT_RENDER_OPTIONS.colors, ...(overrides.colors ?? {}) },
-    typography: { ...DEFAULT_RENDER_OPTIONS.typography, ...(overrides.typography ?? {}) },
+    emphasisStyle: overrides.emphasisStyle,
+    headingFont: overrides.headingFont ?? DEFAULT_RENDER_OPTIONS.headingFont,
+    includeTitle: overrides.includeTitle ?? style.showTitleHeader,
+    tableLayout: overrides.tableLayout ?? DEFAULT_RENDER_OPTIONS.tableLayout,
+    previewAnchors: overrides.previewAnchors,
+    colors: { ...DEFAULT_RENDER_OPTIONS.colors, ...preset?.colors, ...overrides.colors },
+    typography: { ...DEFAULT_RENDER_OPTIONS.typography, ...preset?.typography, ...overrides.typography },
     themeId,
-    style: mergeStyleTokens(themeId, overrides.style)
+    style
   };
 };

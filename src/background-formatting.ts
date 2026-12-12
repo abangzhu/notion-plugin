@@ -1,3 +1,5 @@
+import { withCredentials, safeServiceError } from "./credentials";
+import { platformForURL } from "./site";
 import { planFormatting } from "./formatting-service";
 import {
   collectFormattingInputs,
@@ -38,7 +40,12 @@ const getStorageKey = (tabId: number) => `${FORMATTING_JOB_STATE_PREFIX}:${tabId
 const persistJobState = async (tabId: number, state: FormattingBackgroundState | null) => {
   const key = getStorageKey(tabId);
   if (state) {
-    await chrome.storage.session.set({ [key]: state });
+    try {
+      await chrome.storage.session.set({ [key]: state });
+    } catch {
+      // A large illustration may exhaust session quota. Live jobs still use memory.
+      await chrome.storage.session.remove(key).catch(()=>undefined);
+    }
     return;
   }
   await chrome.storage.session.remove(key);
@@ -203,8 +210,9 @@ const runFormattingJob = async (tabId: number, request: FormattingJobRequest) =>
       { type: "formatting/error", jobId: request.jobId, message });
   };
 
+  let key = "";
   try {
-    const { doc, settings } = request;
+    const { doc } = request;
     const inputs = collectFormattingInputs(doc);
 
     await publishProgress({
@@ -220,6 +228,8 @@ const runFormattingJob = async (tabId: number, request: FormattingJobRequest) =>
 
     await publishProgress({ step: "plan", label: "步骤 2/3：规划智能排版", completed: 0, total: 0 });
 
+    const settings = await withCredentials(request.settings, "formatting");
+    key = settings.apiKey;
     const operations = await planFormatting({
       inputs,
       settings,
@@ -247,11 +257,7 @@ const runFormattingJob = async (tabId: number, request: FormattingJobRequest) =>
       return;
     }
 
-    await publishError(
-      error instanceof Error
-        ? error.message
-        : `智能排版失败 (模型: ${request.settings.model})：请检查模型配置和网络状态`
-    );
+    await publishError(safeServiceError(error, key));
   }
 };
 
@@ -261,7 +267,7 @@ export const setupFormattingBackground = () => {
     if (port.name !== FORMATTING_PORT_NAME) return;
 
     const tabId = getTabIdFromPort(port);
-    if (tabId == null) {
+    if (tabId == null || platformForURL(port.sender?.url) === "unknown") {
       port.disconnect();
       return;
     }

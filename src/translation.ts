@@ -1,6 +1,5 @@
-import { renderDocToText } from "./renderer";
 import { DEFAULT_TRANSLATION_MODEL } from "./translation-config";
-import type { Block, CalloutBlock, Doc, HeadingBlock, ImageBlock, Inline, ListBlock, ParagraphBlock, QuoteBlock, TableBlock } from "./types";
+import type { Block, Doc, Inline } from "./types";
 
 export const TRANSLATION_SETTINGS_KEY = "translationSettings";
 export const TRANSLATION_PORT_NAME = "translation";
@@ -29,7 +28,7 @@ export type TranslationSettings = {
 
 export type TranslationInput = {
   id: string;
-  kind: "rich_text" | "image_alt";
+  kind: "rich_text" | "image_alt" | "title";
   content: string;
 };
 
@@ -42,7 +41,7 @@ export type TranslationJobRequest = {
   jobId: string;
   sourceHash: string;
   doc: Doc;
-  settings: TranslationSettings;
+  settings: Partial<TranslationSettings> & { signature?: string };
 };
 
 export type TranslationPortClientMessage =
@@ -111,83 +110,79 @@ const escapeXmlText = (value: string): string =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
-const escapeXmlAttr = (value: string): string => escapeXmlText(value).replace(/\n/g, " ");
+// Keep the metadata in the source document. A stable slot number distinguishes
+// adjacent links even when their labels match, without sending their URLs.
+const serializeInlines = (inlines: Inline[]): string =>
+  inlines.map(({ type, content }, index) =>
+    `<${type} n="${index}">${escapeXmlText(content)}</${type}>`
+  ).join("");
 
-const hasTranslatableInlineContent = (inlines: Inline[]): boolean =>
-  inlines.some((inline) => inline.type !== "code" && inline.content.trim().length > 0);
+const xmlEntities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", "#39": "'" };
+const unescapeXmlText = (value: string): string =>
+  value.replace(/&(amp|lt|gt|quot|apos|#39);/g, (_, entity) => xmlEntities[entity]);
 
-const serializeInline = (inline: Inline): string => {
-  switch (inline.type) {
-    case "text":
-      return `<text${inline.color === "accent" ? ' accent="1"' : ""}>${escapeXmlText(inline.content)}</text>`;
-    case "bold":
-      return `<bold${inline.color === "accent" ? ' accent="1"' : ""}>${escapeXmlText(inline.content)}</bold>`;
-    case "italic":
-      return `<italic${inline.color === "accent" ? ' accent="1"' : ""}>${escapeXmlText(inline.content)}</italic>`;
-    case "strikethrough":
-      return `<strikethrough${inline.color === "accent" ? ' accent="1"' : ""}>${escapeXmlText(inline.content)}</strikethrough>`;
-    case "underline":
-      return `<underline${inline.color === "accent" ? ' accent="1"' : ""}>${escapeXmlText(inline.content)}</underline>`;
-    case "highlight":
-      return `<highlight color="${escapeXmlAttr(inline.highlightColor)}">${escapeXmlText(inline.content)}</highlight>`;
-    case "code":
-      return `<code>${escapeXmlText(inline.content)}</code>`;
-    case "link":
-      return `<link href="${escapeXmlAttr(inline.href)}">${escapeXmlText(inline.content)}</link>`;
-    default:
-      return "";
+// The service worker has no DOMParser. This deliberately accepts only our flat
+// sequence of text leaves. HTML parsers also treat <link> as a void element.
+const readLeaves = (markup: string) => {
+  const tag = /<([a-z]+) n="(\d+)">([^<>]*)<\/\1>/gy;
+  const leaves: { type: string; content: string }[] = [];
+  while (tag.lastIndex < markup.length) {
+    const match = tag.exec(markup);
+    if (!match || match[2] !== String(leaves.length)) return null;
+    leaves.push({ type: match[1], content: unescapeXmlText(match[3]) });
   }
+  return leaves;
 };
 
-const serializeInlines = (inlines: Inline[]): string => inlines.map((inline) => serializeInline(inline)).join("");
+const urlPattern = /(?:https?:\/\/|www\.)[^\s<>"，。！？；、）】]+/gi;
+const withoutUrls = (value: string): string => value.replace(urlPattern, " ");
+const urls = (text:string) => (text.match(urlPattern) ?? []).map(url=>url.replace(/[.,;!?]+$/, "")).join("\n");
 
-const parseInlineNode = (node: ChildNode): Inline[] => {
-  if (node.nodeType === Node.TEXT_NODE) {
-    const content = node.textContent ?? "";
-    return content ? [{ type: "text", content }] : [];
-  }
+const isTranslatable = (value: string): boolean => Boolean(withoutUrls(value).trim());
 
-  if (node.nodeType !== Node.ELEMENT_NODE) return [];
-
-  const element = node as HTMLElement;
-  const tag = element.tagName.toLowerCase();
-  const content = element.textContent ?? "";
-  const accent = element.getAttribute("accent") === "1";
-
-  switch (tag) {
-    case "text":
-      return content ? [{ type: "text", content, ...(accent ? { color: "accent" } : {}) }] : [];
-    case "bold":
-      return content ? [{ type: "bold", content, ...(accent ? { color: "accent" } : {}) }] : [];
-    case "italic":
-      return content ? [{ type: "italic", content, ...(accent ? { color: "accent" } : {}) }] : [];
-    case "strikethrough":
-      return content ? [{ type: "strikethrough", content, ...(accent ? { color: "accent" } : {}) }] : [];
-    case "underline":
-      return content ? [{ type: "underline", content, ...(accent ? { color: "accent" } : {}) }] : [];
-    case "highlight":
-      return content ? [{ type: "highlight", content, highlightColor: element.getAttribute("color") ?? "" }] : [];
-    case "code":
-      return content ? [{ type: "code", content }] : [];
-    case "link":
-      return content ? [{ type: "link", content, href: element.getAttribute("href") ?? "" }] : [];
-    default:
-      return content ? [{ type: "text", content }] : [];
-  }
+const validatedLeaves = (source: string, markup: string) => {
+  const original = readLeaves(source);
+  const translated = readLeaves(markup);
+  if (!original || !translated || original.length !== translated.length) return null;
+  return original.every(({ type, content }, index) => {
+    const leaf = translated[index];
+    if (leaf.type !== type) return false;
+    if (type === "code" || !isTranslatable(content)) return leaf.content === content;
+    return Boolean(leaf.content.trim()) && urls(content) === urls(leaf.content);
+  }) ? translated : null;
 };
 
 export const parseTranslatedInlines = (markup: string, fallback: Inline[]): Inline[] => {
-  const parser = new DOMParser();
-  const parsed = parser.parseFromString(`<root>${markup}</root>`, "text/html");
-  const root = parsed.body.firstElementChild;
-  if (!root) return fallback;
+  const leaves = validatedLeaves(serializeInlines(fallback), markup);
+  if (!leaves) return fallback;
+  return fallback.map((inline, i) => ({ ...inline, content: leaves[i].content }));
+};
 
-  const inlines: Inline[] = [];
-  root.childNodes.forEach((node) => {
-    inlines.push(...parseInlineNode(node));
-  });
-
-  return inlines.length > 0 ? inlines : fallback;
+// Validate in both the worker (before persisting success) and the UI (before
+// applying restored results). A duplicate invalidates that ID even when equal.
+export const validTranslationOutputs = (
+  inputs: TranslationInput[],
+  outputs: unknown
+): Map<string, string> => {
+  if (!Array.isArray(outputs)) throw new Error("翻译结果缺少 items 数组");
+  const expected = new Map(inputs.map((input) => [input.id, input]));
+  const seen = new Set<string>();
+  const valid = new Map<string, string>();
+  for (const item of outputs) {
+    const input = expected.get(item?.id);
+    if (!input) throw new Error("翻译结果包含未知编号");
+    if (seen.has(input.id)) {
+      valid.delete(input.id);
+      continue;
+    }
+    seen.add(input.id);
+    if (typeof item.content !== "string" || !item.content.trim()) continue;
+    if (input.kind === "rich_text") {
+      if (!validatedLeaves(input.content, item.content)) continue;
+    } else if (urls(input.content) !== urls(item.content)) continue;
+    valid.set(input.id, item.content);
+  }
+  return valid;
 };
 
 export const normalizeTranslationSettings = (
@@ -224,170 +219,88 @@ export const hashDoc = (doc: Doc): string => {
   return `doc_${(hash >>> 0).toString(16)}`;
 };
 
-const pushBlockInlines = (
-  inputs: TranslationInput[],
-  inlines: Inline[],
-  nextRichTextId: () => string
+// Collection, language detection and application share a walk so their IDs
+// cannot drift when a new block kind is introduced.
+const visitTranslationUnits = (
+  doc: Doc,
+  visit: (input: TranslationInput, text: string, apply: (value: string) => void) => void
 ) => {
-  if (!hasTranslatableInlineContent(inlines)) return;
-  inputs.push({
-    id: nextRichTextId(),
-    kind: "rich_text",
-    content: serializeInlines(inlines)
-  });
-};
+  let richTextIndex = 0;
+  let imageAltIndex = 0;
+  const first = doc.blocks[0];
+  const sameHeading = first?.type === "heading" && doc.title?.trim() ===
+    first.children.map((inline) => inline.content).join("").trim();
 
-const walkListForInputs = (
-  inputs: TranslationInput[],
-  list: ListBlock,
-  nextRichTextId: () => string
-) => {
-  list.items.forEach((item) => {
-    pushBlockInlines(inputs, item.children, nextRichTextId);
-    item.nested?.forEach((nested) => walkListForInputs(inputs, nested, nextRichTextId));
-  });
-};
+  if (doc.title && isTranslatable(doc.title) && !sameHeading) {
+    visit({ id: "title", kind: "title", content: doc.title }, doc.title, (text) => { doc.title = text; });
+  }
 
-const walkTableForInputs = (
-  inputs: TranslationInput[],
-  table: TableBlock,
-  nextRichTextId: () => string
-) => {
-  table.rows.forEach((row) => {
-    row.cells.forEach((cell) => {
-      pushBlockInlines(inputs, cell.children, nextRichTextId);
+  const rich = (owner: { children: Inline[] }) => {
+    const text = owner.children.map((inline) => inline.type === "code" ? " " : withoutUrls(inline.content)).join("");
+    if (!text.trim()) return;
+    visit({
+      id: `rich_text_${richTextIndex++}`,
+      kind: "rich_text",
+      content: serializeInlines(owner.children)
+    }, text, (value) => {
+      owner.children = parseTranslatedInlines(value, owner.children);
+      if (sameHeading && owner === first) doc.title = owner.children.map((inline) => inline.content).join("");
     });
-  });
+  };
+
+  const walk = (block: Block): void => {
+    switch (block.type) {
+      case "paragraph":
+      case "heading":
+      case "quote":
+      case "callout":
+      case "emphasis":
+        rich(block);
+        break;
+      case "list":
+        block.items.forEach((item) => {
+          rich(item);
+          item.nested?.forEach(walk);
+        });
+        break;
+      case "steps":
+        block.items.forEach(rich);
+        break;
+      case "table":
+        block.rows.forEach((row) => row.cells.forEach(rich));
+        break;
+      case "image":
+        if (block.alt && isTranslatable(block.alt)) {
+          visit({ id: `image_alt_${imageAltIndex++}`, kind: "image_alt", content: block.alt },
+            block.alt, (value) => { block.alt = value; });
+        }
+        break;
+    }
+  };
+
+  doc.blocks.forEach(walk);
 };
 
 export const collectTranslationInputs = (doc: Doc): TranslationInput[] => {
-  let richTextIndex = 0;
-  let imageAltIndex = 0;
   const inputs: TranslationInput[] = [];
-  const nextRichTextId = () => `rich_text_${richTextIndex++}`;
-  const nextImageAltId = () => `image_alt_${imageAltIndex++}`;
-
-  doc.blocks.forEach((block) => {
-    switch (block.type) {
-      case "heading":
-      case "paragraph":
-      case "quote":
-      case "callout":
-        pushBlockInlines(inputs, block.children, nextRichTextId);
-        break;
-      case "list":
-        walkListForInputs(inputs, block, nextRichTextId);
-        break;
-      case "table":
-        walkTableForInputs(inputs, block, nextRichTextId);
-        break;
-      case "image":
-        if (block.alt?.trim()) {
-          inputs.push({
-            id: nextImageAltId(),
-            kind: "image_alt",
-            content: block.alt
-          });
-        }
-        break;
-      default:
-        break;
-    }
-  });
-
+  visitTranslationUnits(doc, (input) => inputs.push(input));
   return inputs;
 };
 
-const applyTranslatedBlockInlines = (
-  inlines: Inline[],
-  outputs: Map<string, string>,
-  nextRichTextId: () => string
-): Inline[] => {
-  const fallback = inlines;
-  if (!hasTranslatableInlineContent(inlines)) return fallback;
-  const translated = outputs.get(nextRichTextId());
-  return translated ? parseTranslatedInlines(translated, fallback) : fallback;
-};
-
-const applyTranslatedList = (
-  list: ListBlock,
-  outputs: Map<string, string>,
-  nextRichTextId: () => string
-): ListBlock => ({
-  ...list,
-  items: list.items.map((item) => ({
-    ...item,
-    children: applyTranslatedBlockInlines(item.children, outputs, nextRichTextId),
-    nested: item.nested?.map((nested) => applyTranslatedList(nested, outputs, nextRichTextId))
-  }))
-});
-
-const applyTranslatedTable = (
-  table: TableBlock,
-  outputs: Map<string, string>,
-  nextRichTextId: () => string
-): TableBlock => ({
-  ...table,
-  rows: table.rows.map((row) => ({
-    ...row,
-    cells: row.cells.map((cell) => ({
-      ...cell,
-      children: applyTranslatedBlockInlines(cell.children, outputs, nextRichTextId)
-    }))
-  }))
-});
-
-const applyTranslatedImage = (
-  block: ImageBlock,
-  outputs: Map<string, string>,
-  nextImageAltId: () => string
-): ImageBlock => {
-  if (!block.alt?.trim()) return block;
-  const translated = outputs.get(nextImageAltId());
-  return translated ? { ...block, alt: translated } : block;
-};
-
-const applyTranslatedInlineBlock = <T extends HeadingBlock | ParagraphBlock | QuoteBlock | CalloutBlock>(
-  block: T,
-  outputs: Map<string, string>,
-  nextRichTextId: () => string
-): T => ({
-  ...block,
-  children: applyTranslatedBlockInlines(block.children, outputs, nextRichTextId)
-});
-
 export const applyTranslationOutputsToDoc = (doc: Doc, translatedOutputs: TranslationOutput[]): Doc => {
-  const outputs = new Map(translatedOutputs.map((item) => [item.id, item.content]));
-  let richTextIndex = 0;
-  let imageAltIndex = 0;
-  const nextRichTextId = () => `rich_text_${richTextIndex++}`;
-  const nextImageAltId = () => `image_alt_${imageAltIndex++}`;
-
-  const translatedBlocks = structuredClone(doc.blocks).map((block): Block => {
-    switch (block.type) {
-      case "heading":
-      case "paragraph":
-      case "quote":
-      case "callout":
-        return applyTranslatedInlineBlock(block, outputs, nextRichTextId);
-      case "list":
-        return applyTranslatedList(block, outputs, nextRichTextId);
-      case "table":
-        return applyTranslatedTable(block, outputs, nextRichTextId);
-      case "image":
-        return applyTranslatedImage(block, outputs, nextImageAltId);
-      default:
-        return block;
-    }
-  });
-
-  return {
-    ...structuredClone(doc),
-    blocks: translatedBlocks
-  };
+  const inputs = collectTranslationInputs(doc);
+  const valid = validTranslationOutputs(inputs, translatedOutputs);
+  if (valid.size !== inputs.length) throw new Error("译文不完整或富文本格式已改变，请重新翻译");
+  const result = structuredClone(doc);
+  visitTranslationUnits(result, ({ id }, _, apply) => apply(valid.get(id)!));
+  return result;
 };
 
-export const getTranslationSourceText = (doc: Doc): string => renderDocToText(doc);
+export const getTranslationSourceText = (doc: Doc): string => {
+  const lines: string[] = [];
+  visitTranslationUnits(doc, (_, text) => lines.push(withoutUrls(text)));
+  return lines.join("\n");
+};
 
 export const detectDocLanguage = (doc: Doc): DetectedLanguage => {
   const text = getTranslationSourceText(doc).trim();

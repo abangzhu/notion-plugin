@@ -1,28 +1,23 @@
 import { mergeRenderOptions } from "./theme";
 import type { RenderOptions } from "./theme";
-import type { Block, Doc, Inline, ListBlock, ListItem, TableBlock } from "./types";
+import type { Block, Doc, HeadingBlock, Inline, ListBlock, ListItem, TableBlock, TableCell } from "./types";
 import type { ImageMap } from "./image-loader";
 import {
   buildBodyParagraphStyle,
   escapeHtml,
+  fontFamilyStyle,
+  hasStepMarker,
+  headingFontStyle,
   inlinesToHtml,
   inlinesToLeafHtml,
   normalizeHref,
   wrapLeaf
 } from "./render-helpers";
-import { renderSkinBlock, renderSkinTitle } from "./renderer-skin";
+import { renderCode, renderSkinBlock, renderSkinTitle, renderSteps } from "./renderer-skin";
 
 type ReferenceItem = {
   href: string;
   text: string;
-};
-
-const hostnameOf = (href: string): string => {
-  try {
-    return new URL(href).hostname.replace(/^www\./, "");
-  } catch {
-    return href;
-  }
 };
 
 const collectReferencesFromInlines = (
@@ -116,7 +111,7 @@ const effectiveHeadingLevel = (level: HeadingLevel, map: Map<HeadingLevel, Headi
   map.get(level) ?? level;
 
 // 章节自动序号（01 / 02 …）：仅当章节标题 ≥2 个且作者没有自带编号时启用，避免出现"01 一、标题"
-const AUTHOR_NUMBERED = /^\s*(?:第[一二三四五六七八九十百\d]+[章节部分篇讲]|(?:\d{1,2}|[一二三四五六七八九十]+)[.、．:：)）\s]|part\s*\d|step\s*\d)/i;
+const AUTHOR_NUMBERED = /^\s*(?:第[一二三四五六七八九十百\d]+[章节部分篇讲]|(?:\d{1,3}|[一二三四五六七八九十]+)(?:[.．\s]|$)|(?:part|chapter)\s*\d)/i;
 
 export const buildChapterNumbers = (
   doc: Doc,
@@ -128,7 +123,7 @@ export const buildChapterNumbers = (
   );
   if (chapters.length < 2) return new Map();
   const numbered = chapters.some((block) =>
-    AUTHOR_NUMBERED.test(block.children.map((child) => child.content).join(""))
+    hasStepMarker(block.children) || AUTHOR_NUMBERED.test(block.children.map((child) => child.content).join(""))
   );
   if (numbered) return new Map();
   return new Map(chapters.map((block, index) => [block as Block, index + 1]));
@@ -165,8 +160,7 @@ const headingToHtml = (
   const center = hs.align === "center";
   const mAuto = hs.fitContent && center ? "auto" : "0";
   const parts = [
-    `font-family:${options.fontStack}`,
-    `font-size:${fontSize}px`,
+    `${headingFontStyle(options)}font-size:${fontSize}px`,
     `font-weight:${weight}`,
     `margin:${mt}px ${mAuto} ${mb}px ${mAuto}`,
     `line-height:${hs.lineHeight}`,
@@ -180,7 +174,7 @@ const headingToHtml = (
   if (center && !hs.fitContent) parts.push("text-align:center");
   if (hs.decoration === "underline") parts.push(`border-bottom:2px solid ${accent}`, "padding-bottom:6px");
   else if (hs.decoration === "sidebar") parts.push(`border-left:3px solid ${accent}`, "padding-left:10px");
-  return `<${tag} style="${parts.join(";")};">${inlinesToLeafHtml(block.children, options, indexMap)}</${tag}>`;
+  return `<${tag} style="${parts.join(";")};">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
 };
 
 // 金句卡：引用的卡片式变体（居中、大引号、卡片底色），由 StyleTokens.quoteVariant === "card" 触发
@@ -192,9 +186,9 @@ const quoteCardHtml = (
   const inner = inlinesToHtml(block.children, options, indexMap) || "<br/>";
   const baseSize = Number.parseFloat(options.typography.bodySize) || 16;
   const bg = options.style.calloutBg ?? options.colors.codeBg;
-  return `<section style="margin:24px 0;padding:22px 20px;background:${bg};border-radius:${options.style.radiusMd};text-align:left;font-family:${options.fontStack};"><p style="overflow-wrap:break-word;font-size:${Math.round(
-    baseSize * 2.4
-  )}px;line-height:1.2;color:${options.colors.link};margin:0 0 6px;"><span leaf="">&ldquo;</span></p><p style="overflow-wrap:break-word;margin:0;font-size:${Math.round(
+  return `<section style="margin:24px 0;padding:22px 20px;background:${bg};border-radius:${options.style.radiusMd};text-align:left;${fontFamilyStyle(options.fontStack)}"><p style="overflow-wrap:break-word;font-size:${Math.round(
+    baseSize * 1.6
+  )}px;line-height:1.5;color:${options.colors.link};margin:0 0 6px;"><span leaf="">&ldquo;</span></p><p style="overflow-wrap:break-word;margin:0;font-size:${Math.round(
     baseSize * 1.1
   )}px;line-height:1.7;font-weight:600;color:${options.colors.text};">${wrapLeaf(inner)}</p></section>`;
 };
@@ -227,13 +221,6 @@ const listToHtml = (
   const listStyleType = list.ordered
     ? orderedStyles[Math.min(depth, orderedStyles.length - 1)]
     : unorderedStyles[Math.min(depth, unorderedStyles.length - 1)];
-  const isAccentTheme =
-    options.themeId === "red" ||
-    options.themeId === "blue" ||
-    options.themeId === "sspai" ||
-    options.themeId === "matcha" ||
-    options.themeId === "bento";
-  const itemTextColor = !list.ordered && isAccentTheme ? options.colors.text : options.colors.text;
   const extraStyle = options.style.skin
     ? `margin:16px 0;padding-left:1.5em;${options.style.skin.listAccent ? `color:${options.colors.link};` : ""}`
     : options.themeId === "bento"
@@ -244,58 +231,105 @@ const listToHtml = (
           ? `margin:14px 0;padding-left:1.65em;`
           : "padding-left:1.5em;";
   const listItems = list.items
-    .map((item) => listItemToHtml(item, options, depth, indexMap, itemTextColor, imageMap))
+    .map((item) => listItemToHtml(item, options, depth, indexMap, options.colors.text, imageMap))
     .join("");
-  return `<${tag} style="list-style-type:${listStyleType};${extraStyle}list-style-position:outside;" class="list-paddingleft-1">${listItems}</${tag}>`;
+  return `<${tag} style="list-style-type:${listStyleType};${extraStyle}list-style-position:outside;">${listItems}</${tag}>`;
 };
+
+type TableLayout = NonNullable<RenderOptions["tableLayout"]>;
+
+const cellText = (cell: TableCell) =>
+  cell.children.map((inline) => inline.content).join("").trim();
+
+// Estimate fit at the same 343px measure as the phone preview, even in proofing mode.
+// Browser and device fonts can differ. Keep a small allowance for borders and rounding.
+const measureCell = (options?: Pick<RenderOptions,"fontStack"|"typography">) => {
+  const size = parseFloat(options?.typography.bodySize ?? "16");
+  const ctx = typeof document !== "undefined" ? document.createElement("canvas").getContext?.("2d") : null;
+  if (ctx) ctx.font = size+"px "+(options?.fontStack || "system-ui, sans-serif");
+  return (value:string) => ctx ? ctx.measureText(value).width :
+    Array.from(value).reduce((sum,letter)=>sum+size*(letter.charCodeAt(0)>255?1:0.58),0);
+};
+
+export const resolveTableLayout = (
+  table: TableBlock, layout: TableLayout = "auto", options?: Pick<RenderOptions,"fontStack"|"typography">
+): Exclude<TableLayout, "auto"> => {
+  const [first, ...rest] = table.rows;
+  if (!first || (first.isHeader && !rest.length)) return "original";
+  if (layout !== "auto") return layout;
+  const columns = first.cells.length;
+  if (columns < 2 || !first.isHeader || first.cells.some((cell) => !cellText(cell))) return "original";
+  if (rest.some((row) => row.isHeader || row.cells.length !== columns)) return "original";
+  const width = measureCell(options);
+  const room = (count:number) => 343/count - (count >= 4 ? 11 : 19);
+  const numericOverflow = (count:number) => rest.some(row=>row.cells.some(cell=>{
+    const text = cellText(cell);
+    return isNumericCell(text) && width(text)>room(count);
+  }));
+  const longCell = columns === 4 && table.rows.some(row => row.cells.some(cell => width(cellText(cell)) > room(columns)));
+  if (columns <= 4 && !longCell && !numericOverflow(columns)) return "original";
+  return table.rows.length <= Math.min(3,columns-1) && !numericOverflow(table.rows.length) ? "transpose" : "records";
+};
+
+const recordsToHtml = (table: TableBlock, options: RenderOptions, indexMap?: Map<string, number>): string => {
+  const headers = table.rows[0].isHeader ? table.rows[0].cells : [];
+  const records = headers.length ? table.rows.slice(1) : table.rows;
+  const labelColor = options.colors.subText;
+  const html = records.map((row) => {
+    const fields = Array.from({ length: Math.max(headers.length, row.cells.length) }, (_, i) => {
+      const name = headers[i] && cellText(headers[i])
+        ? inlinesToHtml(headers[i].children, options, indexMap, true)
+        : `第 ${i + 1} 列`;
+      const value = inlinesToHtml(row.cells[i]?.children ?? [], options, indexMap);
+      const label = `<strong style="color:${labelColor};font-weight:600;">${name}：</strong>`;
+      return `<p style="${buildBodyParagraphStyle(options)}margin:0 0 6px;text-align:left;">${wrapLeaf(label + value)}</p>`;
+    }).join("");
+    return `<section style="padding:14px 0 8px;border-top:1px solid ${options.colors.divider};">${fields}</section>`;
+  }).join("");
+  return `<section style="margin:20px 0;border-bottom:1px solid ${options.colors.divider};">${html}</section>`;
+};
+
+const isNumericCell = (value: string): boolean =>
+  /^[+−-]?[¥￥$€£]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[%％]|元|万|亿|人|次|倍|ms|s|GB|MB)?$/i.test(value);
 
 const tableToHtml = (
   table: TableBlock,
   options: RenderOptions,
   indexMap?: Map<string, number>
 ): string => {
-  const rows = table.rows;
-  const columnCount = rows.reduce((max, row) => Math.max(max, row.cells.length), 0) || 1;
-  const widthPercent = Math.floor(100 / columnCount);
-  const isNotion = options.themeId === "notion";
-  const isMatcha = options.themeId === "matcha";
-  const isAcademia = options.themeId === "academia";
-  const isBento = options.themeId === "bento";
-  const headerBackground = isMatcha
-    ? "#eef7ec"
-    : isAcademia
-      ? "#f3e7d2"
-      : isBento
-        ? "#eef4ff"
-        : isNotion
-          ? "#f7f6f3"
-          : "#f5f5f5";
-  const bodyBackground = isAcademia ? "#fffaf1" : "#ffffff";
-  const borderColor = options.colors.divider;
-  const tableBorderStyle = isBento
-    ? `border:1px solid ${borderColor};border-radius:8px;overflow:hidden;`
-    : `border:1px solid ${borderColor};`;
-  const tbody = rows
-    .map((row) => {
-      const isHeader = row.isHeader === true;
-      const cellTag = isHeader ? "th" : "td";
-      const headerBg = isHeader ? `background:${headerBackground};` : `background:${bodyBackground};`;
-      const headerWeight = isHeader ? "font-weight:700;" : "";
-      const cells = row.cells
-        .map((cell) => {
-          const cellPadding = isBento ? "10px 12px" : isAcademia ? "8px 10px" : "6px 8px";
-          return `<${cellTag} style="overflow-wrap:anywhere;font-family:${options.fontStack};font-size:${options.typography.bodySize};vertical-align:top;width:${widthPercent}%;border:1px solid ${borderColor};padding:${cellPadding};${headerBg}${headerWeight}${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}">${inlinesToLeafHtml(
-            cell.children,
-            options,
-            indexMap
-          )}</${cellTag}>`;
-        })
-        .join("");
-      return `<tr style="font-size:${options.typography.bodySize};">${cells}</tr>`;
-    })
-    .join("");
+  const { rows } = table;
+  const columns = rows.reduce((max, row) => Math.max(max, row.cells.length), 0);
+  if (!columns) return "";
+  const mode = resolveTableLayout(table, options.tableLayout, options);
+  if (mode === "records") return recordsToHtml(table, options, indexMap);
 
-  return `<table style="font-size:${options.typography.bodySize};margin:${isBento ? "18px 0" : "12px 0"};line-height:${options.typography.bodyLineHeight};border-collapse:collapse;width:100%;${tableBorderStyle}">${tbody}</table>`;
+  // 仅改变读取顺序，首行表头转为左侧表头，原始结构与引用编号保持不变。
+  const transpose = mode === "transpose";
+  const rowCount = transpose ? columns : rows.length;
+  const columnCount = transpose ? rows.length : columns;
+  const skin = options.style.skin;
+  const line = skin?.table === "line";
+  const divider = options.colors.divider;
+  const tint = skin?.tint ?? options.style.calloutBg ?? options.colors.codeBg;
+  const padding = columnCount >= 4 ? "7px 4px" : "8px";
+  const base = `overflow-wrap:anywhere;word-break:break-word;${fontFamilyStyle(options.fontStack)}font-size:${options.typography.bodySize};color:${options.colors.text};vertical-align:top;padding:${padding};`;
+  const tbody = Array.from({ length: rowCount }, (_, r) => {
+    const cells = Array.from({ length: columnCount }, (_, c) => {
+      const row = rows[transpose ? c : r];
+      const cell = row.cells[transpose ? r : c];
+      const header = row.isHeader === true;
+      const tag = header ? "th" : "td";
+      const align = !header && cell && isNumericCell(cellText(cell)) ? "right" : "left";
+      const border = line
+        ? `border:0;border-bottom:${header && !transpose ? `2px solid ${options.colors.text}` : `1px solid ${divider}`};`
+        : `border:1px solid ${divider};`;
+      const fill = header ? `font-weight:700;${line ? "" : `background:${tint};`}` : "";
+      const content = inlinesToLeafHtml(cell?.children ?? [], options, indexMap, header);
+      return `<${tag} style="${base}text-align:${align};${border}${fill}">${content}</${tag}>`;
+    }).join("");
+    return `<tr>${cells}</tr>`;
+  }).join("");
+  return `<table style="font-size:${options.typography.bodySize};margin:20px 0;line-height:${options.typography.bodyLineHeight};border-collapse:collapse;table-layout:fixed;width:100%;border:0;">${tbody}</table>`;
 };
 
 const blockToHtml = (
@@ -343,74 +377,34 @@ const blockToHtml = (
           level === 1
             ? `0 0 ${Math.round(baseSize * 1.8)}px`
             : `${Math.round(baseSize * 1.7)}px 0 ${Math.round(baseSize * 0.7)}px`;
-        return `<${tag} style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${fontSize};font-weight:700;margin:${margin};line-height:1.5;color:${options.colors.text};letter-spacing:0;">${inlinesToLeafHtml(
-          block.children,
-          options,
-          indexMap
-        )}</${tag}>`;
+        return `<${tag} style="overflow-wrap:break-word;${headingFontStyle(options)}font-size:${fontSize};font-weight:700;margin:${margin};line-height:1.5;color:${options.colors.text};letter-spacing:0;">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
       }
       if (isMatcha) {
         if (level === 1) {
-          return `<${tag} style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${h1Size}px;font-weight:700;line-height:1.5;margin:0 0 ${Math.round(baseSize * 2)}px;color:${options.colors.text};padding:0 0 10px;border-bottom:2px solid ${options.colors.border};">${inlinesToLeafHtml(
-            block.children,
-            options,
-            indexMap
-          )}</${tag}>`;
+          return `<${tag} style="overflow-wrap:break-word;${headingFontStyle(options)}font-size:${h1Size}px;font-weight:700;line-height:1.5;margin:0 0 ${Math.round(baseSize * 2)}px;color:${options.colors.text};padding:0 0 10px;border-bottom:2px solid ${options.colors.border};">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
         }
         if (level === 2) {
-          return `<${tag} style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${h2Size}px;font-weight:700;line-height:1.5;margin:${Math.round(baseSize * 2.2)}px 0 ${Math.round(baseSize * 1)}px;color:${options.colors.text};padding:2px 0 2px 12px;border-left:4px solid ${options.colors.link};background:#f7fbf4;">${inlinesToLeafHtml(
-            block.children,
-            options,
-            indexMap
-          )}</${tag}>`;
+          return `<${tag} style="overflow-wrap:break-word;${headingFontStyle(options)}font-size:${h2Size}px;font-weight:700;line-height:1.5;margin:${Math.round(baseSize * 2.2)}px 0 ${Math.round(baseSize * 1)}px;color:${options.colors.text};padding:2px 0 2px 12px;border-left:4px solid ${options.colors.link};background:#f7fbf4;">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
         }
-        return `<${tag} style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${h3Size}px;font-weight:700;line-height:1.5;margin:${Math.round(baseSize * 1.8)}px 0 ${Math.round(baseSize * 0.8)}px;color:${options.colors.link};">${inlinesToLeafHtml(
-          block.children,
-          options,
-          indexMap
-        )}</${tag}>`;
+        return `<${tag} style="overflow-wrap:break-word;${headingFontStyle(options)}font-size:${h3Size}px;font-weight:700;line-height:1.5;margin:${Math.round(baseSize * 1.8)}px 0 ${Math.round(baseSize * 0.8)}px;color:${options.colors.link};">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
       }
       if (isAcademia) {
         if (level === 1) {
-          return `<${tag} style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${h1Size}px;font-weight:700;line-height:1.5;margin:0 0 ${Math.round(baseSize * 2.1)}px;color:${options.colors.text};padding:0 0 12px;border-bottom:1px solid ${options.colors.border};">${inlinesToLeafHtml(
-            block.children,
-            options,
-            indexMap
-          )}</${tag}>`;
+          return `<${tag} style="overflow-wrap:break-word;${headingFontStyle(options)}font-size:${h1Size}px;font-weight:700;line-height:1.5;margin:0 0 ${Math.round(baseSize * 2.1)}px;color:${options.colors.text};padding:0 0 12px;border-bottom:1px solid ${options.colors.border};">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
         }
         if (level === 2) {
-          return `<${tag} style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${h2Size}px;font-weight:700;line-height:1.5;margin:${Math.round(baseSize * 2.4)}px 0 ${Math.round(baseSize)}px;color:${options.colors.link};">${inlinesToLeafHtml(
-            block.children,
-            options,
-            indexMap
-          )}</${tag}>`;
+          return `<${tag} style="overflow-wrap:break-word;${headingFontStyle(options)}font-size:${h2Size}px;font-weight:700;line-height:1.5;margin:${Math.round(baseSize * 1.6)}px 0 ${Math.round(baseSize)}px;color:${options.colors.link};">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
         }
-        return `<${tag} style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${h3Size}px;font-weight:700;line-height:1.5;margin:${Math.round(baseSize * 1.8)}px 0 ${Math.round(baseSize * 0.8)}px;color:${options.colors.text};padding-left:10px;border-left:3px solid ${options.colors.border};">${inlinesToLeafHtml(
-          block.children,
-          options,
-          indexMap
-        )}</${tag}>`;
+        return `<${tag} style="overflow-wrap:break-word;${headingFontStyle(options)}font-size:${h3Size}px;font-weight:700;line-height:1.5;margin:${Math.round(baseSize * 1.8)}px 0 ${Math.round(baseSize * 0.8)}px;color:${options.colors.text};padding-left:10px;border-left:3px solid ${options.colors.border};">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
       }
       if (isBento) {
         if (level === 1) {
-          return `<${tag} style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${h1Size}px;font-weight:800;line-height:1.5;margin:0 0 ${Math.round(baseSize * 2)}px;color:${options.colors.text};padding:0 0 12px;border-bottom:1px solid ${options.colors.divider};">${inlinesToLeafHtml(
-            block.children,
-            options,
-            indexMap
-          )}</${tag}>`;
+          return `<${tag} style="overflow-wrap:break-word;${headingFontStyle(options)}font-size:${h1Size}px;font-weight:800;line-height:1.5;margin:0 0 ${Math.round(baseSize * 2)}px;color:${options.colors.text};padding:0 0 12px;border-bottom:1px solid ${options.colors.divider};">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
         }
         if (level === 2) {
-          return `<${tag} style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${h2Size}px;font-weight:800;line-height:1.5;margin:${Math.round(baseSize * 2)}px 0 ${Math.round(baseSize)}px;color:${options.colors.text};padding:8px 12px;background:#f8fafc;border:1px solid ${options.colors.divider};border-left:4px solid ${options.colors.link};border-radius:8px;">${inlinesToLeafHtml(
-            block.children,
-            options,
-            indexMap
-          )}</${tag}>`;
+          return `<${tag} style="overflow-wrap:break-word;${headingFontStyle(options)}font-size:${h2Size}px;font-weight:800;line-height:1.5;margin:${Math.round(baseSize * 2)}px 0 ${Math.round(baseSize)}px;color:${options.colors.text};padding:8px 12px;background:#f8fafc;border:1px solid ${options.colors.divider};border-left:4px solid ${options.colors.link};border-radius:8px;">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
         }
-        return `<${tag} style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${h3Size}px;font-weight:700;line-height:1.5;margin:${Math.round(baseSize * 1.6)}px 0 ${Math.round(baseSize * 0.7)}px;color:${options.colors.link};">${inlinesToLeafHtml(
-          block.children,
-          options,
-          indexMap
-        )}</${tag}>`;
+        return `<${tag} style="overflow-wrap:break-word;${headingFontStyle(options)}font-size:${h3Size}px;font-weight:700;line-height:1.5;margin:${Math.round(baseSize * 1.6)}px 0 ${Math.round(baseSize * 0.7)}px;color:${options.colors.link};">${inlinesToLeafHtml(block.children, options, indexMap, true)}</${tag}>`;
       }
       return headingToHtml(block, options, indexMap, level);
     }
@@ -424,48 +418,48 @@ const blockToHtml = (
       if (block.variant === "card" || options.style.quoteVariant === "card")
         return quoteCardHtml(block, options, indexMap);
       if (isNotion) {
-        return `<blockquote style="overflow-wrap:break-word;font-family:${options.fontStack};border-left:3px solid ${options.colors.border};padding:2px 0 2px 14px;margin:18px 0;color:${options.colors.subText};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
+        return `<blockquote style="overflow-wrap:break-word;${fontFamilyStyle(options.fontStack)}border-left:3px solid ${options.colors.border};padding:2px 0 2px 14px;margin:18px 0;color:${options.colors.subText};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
           block.children,
           options,
           indexMap
         )}</blockquote>`;
       }
       if (isMatcha) {
-        return `<blockquote style="overflow-wrap:break-word;font-family:${options.fontStack};border-left:4px solid ${options.colors.link};padding:12px 14px;margin:20px 0;background:#f5faf2;color:${options.colors.text};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
+        return `<blockquote style="overflow-wrap:break-word;${fontFamilyStyle(options.fontStack)}border-left:4px solid ${options.colors.link};padding:12px 14px;margin:20px 0;background:#f5faf2;color:${options.colors.text};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
           block.children,
           options,
           indexMap
         )}</blockquote>`;
       }
       if (isAcademia) {
-        return `<blockquote style="overflow-wrap:break-word;font-family:${options.fontStack};border-top:1px solid ${options.colors.border};border-bottom:1px solid ${options.colors.border};padding:14px 8px;margin:22px 0;background:#fffaf1;color:${options.colors.subText};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};font-style:italic;">${inlinesToLeafHtml(
+        return `<blockquote style="overflow-wrap:break-word;${fontFamilyStyle(options.fontStack)}border-top:1px solid ${options.colors.border};border-bottom:1px solid ${options.colors.border};padding:14px 8px;margin:22px 0;background:#fffaf1;color:${options.colors.subText};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
           block.children,
           options,
           indexMap
         )}</blockquote>`;
       }
       if (isBento) {
-        return `<blockquote style="overflow-wrap:break-word;font-family:${options.fontStack};border:1px solid ${options.colors.divider};border-left:4px solid ${options.colors.link};border-radius:8px;padding:12px 14px;margin:20px 0;background:#f8fafc;color:${options.colors.text};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
+        return `<blockquote style="overflow-wrap:break-word;${fontFamilyStyle(options.fontStack)}border:1px solid ${options.colors.divider};border-left:4px solid ${options.colors.link};border-radius:8px;padding:12px 14px;margin:20px 0;background:#f8fafc;color:${options.colors.text};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
           block.children,
           options,
           indexMap
         )}</blockquote>`;
       }
       if (isBlack) {
-        return `<blockquote style="overflow-wrap:break-word;font-family:${options.fontStack};border-left:8px solid ${options.colors.border};padding:10px;margin:20px 0;background-color:#f5f5f5;color:${options.colors.subText};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
+        return `<blockquote style="overflow-wrap:break-word;${fontFamilyStyle(options.fontStack)}border-left:8px solid ${options.colors.border};padding:10px;margin:20px 0;background-color:#f5f5f5;color:${options.colors.subText};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
           block.children,
           options,
           indexMap
         )}</blockquote>`;
       }
       if (isSspai) {
-        return `<blockquote style="overflow-wrap:break-word;font-family:${options.fontStack};border-left:2px solid ${options.colors.link};padding:24px 16px 12px;margin:24px 0 36px;background:url('https://new-notion-1315843248.cos.ap-guangzhou.myqcloud.com/theme/pie/pie_blockquote.svg') 12px 0 / 12px no-repeat;color:${options.colors.subText};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
+        return `<blockquote style="overflow-wrap:break-word;${fontFamilyStyle(options.fontStack)}border-left:2px solid ${options.colors.link};padding:24px 16px 12px;margin:24px 0 36px;background:#fff7f7;color:${options.colors.subText};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
           block.children,
           options,
           indexMap
         )}</blockquote>`;
       }
-      return `<blockquote style="overflow-wrap:break-word;font-family:${options.fontStack};border-left:${isAccentTheme ? "3px" : "4px"} solid ${options.colors.border};padding:${isAccentTheme ? "1px 10px 1px 20px" : "0 0 0 12px"};margin:${isAccentTheme ? "20px 0" : "16px 0"};color:${options.colors.subText};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
+      return `<blockquote style="overflow-wrap:break-word;${fontFamilyStyle(options.fontStack)}border-left:${isAccentTheme ? "3px" : "4px"} solid ${options.colors.border};padding:${isAccentTheme ? "1px 10px 1px 20px" : "0 0 0 12px"};margin:${isAccentTheme ? "20px 0" : "16px 0"};color:${options.colors.subText};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};">${inlinesToLeafHtml(
         block.children,
         options,
         indexMap
@@ -474,24 +468,24 @@ const blockToHtml = (
       const icon = escapeHtml((block.icon || "💡").trim() || "💡");
       const inner = inlinesToHtml(block.children, options, indexMap) || "<br/>";
       if (isNotion) {
-        return `<section style="margin:16px 0;padding:12px 14px;background:${options.style.calloutBg ?? options.colors.codeBg};border-radius:6px;color:${options.colors.text};font-family:${options.fontStack};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:8px;">${icon}</strong>${inner}</span></p></section>`;
+        return `<section style="margin:16px 0;padding:12px 14px;background:${options.style.calloutBg ?? options.colors.codeBg};border-radius:6px;color:${options.colors.text};${fontFamilyStyle(options.fontStack)}line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:8px;">${icon}</strong>${inner}</span></p></section>`;
       }
       if (isMatcha) {
-        return `<section style="margin:16px 0;padding:12px 14px;background:#f2f8ef;border:1px solid ${options.colors.border};border-left:4px solid ${options.colors.link};border-radius:6px;color:${options.colors.text};font-family:${options.fontStack};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:8px;color:${options.colors.link};">${icon}</strong>${inner}</span></p></section>`;
+        return `<section style="margin:16px 0;padding:12px 14px;background:#f2f8ef;border:1px solid ${options.colors.border};border-left:4px solid ${options.colors.link};border-radius:6px;color:${options.colors.text};${fontFamilyStyle(options.fontStack)}line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:8px;color:${options.colors.link};">${icon}</strong>${inner}</span></p></section>`;
       }
       if (isAcademia) {
-        return `<section style="margin:18px 0;padding:12px 14px;background:#fbf4e8;border:1px solid ${options.colors.divider};border-top:3px solid ${options.colors.border};color:${options.colors.text};font-family:${options.fontStack};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:8px;color:${options.colors.link};">${icon}</strong>${inner}</span></p></section>`;
+        return `<section style="margin:18px 0;padding:12px 14px;background:#fbf4e8;border:1px solid ${options.colors.divider};border-top:3px solid ${options.colors.border};color:${options.colors.text};${fontFamilyStyle(options.fontStack)}line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:8px;color:${options.colors.link};">${icon}</strong>${inner}</span></p></section>`;
       }
       if (isBento) {
-        return `<section style="margin:16px 0;padding:14px;background:#f8fafc;border:1px solid ${options.colors.divider};border-radius:8px;box-shadow:0 1px 0 rgba(15,23,42,0.04);color:${options.colors.text};font-family:${options.fontStack};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:8px;color:${options.colors.link};">${icon}</strong>${inner}</span></p></section>`;
+        return `<section style="margin:16px 0;padding:14px;background:#f8fafc;border:1px solid ${options.colors.divider};border-radius:8px;color:${options.colors.text};${fontFamilyStyle(options.fontStack)}line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:8px;color:${options.colors.link};">${icon}</strong>${inner}</span></p></section>`;
       }
       if (isBlack) {
-        return `<section style="margin:16px 0;padding:10px 12px;background:#f5f5f5;border-left:8px solid ${options.colors.border};color:${options.colors.text};font-family:${options.fontStack};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:6px;">${icon}</strong>${inner}</span></p></section>`;
+        return `<section style="margin:16px 0;padding:10px 12px;background:#f5f5f5;border-left:8px solid ${options.colors.border};color:${options.colors.text};${fontFamilyStyle(options.fontStack)}line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:6px;">${icon}</strong>${inner}</span></p></section>`;
       }
       if (isSspai) {
-        return `<section style="margin:16px 0;padding:10px 12px;background:#fff7f7;border-left:2px solid ${options.colors.link};color:${options.colors.text};font-family:${options.fontStack};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:6px;color:${options.colors.link};">${icon}</strong>${inner}</span></p></section>`;
+        return `<section style="margin:16px 0;padding:10px 12px;background:#fff7f7;border-left:2px solid ${options.colors.link};color:${options.colors.text};${fontFamilyStyle(options.fontStack)}line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:6px;color:${options.colors.link};">${icon}</strong>${inner}</span></p></section>`;
       }
-      return `<section style="margin:16px 0;padding:10px 12px;background:${options.style.calloutBg ?? options.colors.codeBg};border-left:3px solid ${options.colors.border};border-radius:4px;color:${options.colors.text};font-family:${options.fontStack};line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:6px;color:${isAccentTheme ? options.colors.link : options.colors.text};">${icon}</strong>${inner}</span></p></section>`;
+      return `<section style="margin:16px 0;padding:10px 12px;background:${options.style.calloutBg ?? options.colors.codeBg};border-left:3px solid ${options.colors.border};border-radius:4px;color:${options.colors.text};${fontFamilyStyle(options.fontStack)}line-height:${options.typography.bodyLineHeight};font-size:${options.typography.bodySize};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}"><p style="overflow-wrap:break-word;margin:0;"><span leaf=""><strong style="margin-right:6px;color:${isAccentTheme ? options.colors.link : options.colors.text};">${icon}</strong>${inner}</span></p></section>`;
     }
     case "divider":
       if (isNotion || isMatcha || isAcademia || isBento) {
@@ -499,45 +493,17 @@ const blockToHtml = (
         const dividerColor = isAcademia ? options.colors.border : options.colors.divider;
         return `<hr style="border:none;border-top:1px solid ${dividerColor};margin:${dividerMargin};" />`;
       }
-      return isAccentTheme || isBlack || isSspai
-        ? `<hr style="border-style:solid;border-width:1px 0 0;border-color:${options.colors.divider};transform-origin:0 0;transform:scale(1,${isSspai ? "1" : "0.5"});margin:${isSspai ? "15px 0" : "16px 0"};" />`
-        : `<hr style="border:none;border-top:1px solid ${options.colors.divider};margin:16px 0;" />`;
+      return `<hr style="border:none;border-top:1px solid ${options.colors.divider};margin:16px 0;" />`;
     case "image": {
       const imgSrc = imageMap?.get(block.src) ?? block.src;
       const imageRadius = isAcademia ? "0" : isBento ? "8px" : "6px";
       const imageMargin = isBento || isAcademia ? "22px 0" : "16px 0";
       const imageBorder =
         isAcademia || isBento || isMatcha ? `border:1px solid ${options.colors.divider};` : "";
-      return `<p style="overflow-wrap:break-word;text-align:center;margin:${imageMargin};"><img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(block.alt ?? "")}" style="max-width:100%;border-radius:${imageRadius};${imageBorder}" /></p>`;
+      return `<p style="overflow-wrap:break-word;text-align:center;margin:${imageMargin};"><img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(block.alt ?? "")}" style="max-width:100%;box-sizing:border-box;border-radius:${imageRadius};${imageBorder}" /></p>`;
     }
-    case "code": {
-      const langLabel = block.language ?? "";
-      const codeSize = Math.max(13, Math.round(baseSize * 0.9));
-      const macDots = `<span style="display:flex;padding:10px 14px 0px;"><svg xmlns="http://www.w3.org/2000/svg" version="1.1" x="0px" y="0px" width="45px" height="13px" viewBox="0 0 450 130" role="img" aria-label="code-window"><ellipse cx="50" cy="65" rx="50" ry="52" stroke="rgb(220,60,54)" stroke-width="2" fill="rgb(237,108,96)"></ellipse><ellipse cx="225" cy="65" rx="50" ry="52" stroke="rgb(218,151,33)" stroke-width="2" fill="rgb(247,193,81)"></ellipse><ellipse cx="400" cy="65" rx="50" ry="52" stroke="rgb(27,161,37)" stroke-width="2" fill="rgb(100,200,86)"></ellipse></svg></span>`;
-      const langAttr = langLabel ? ` data-language-pending="${escapeHtml(langLabel)}"` : "";
-      const codeTextColor = isPineapple
-        ? "#333"
-        : isNotion || isMatcha || isBento
-          ? "#24292f"
-          : isAcademia
-            ? "#4f3f30"
-            : "rgb(201,209,217)";
-      const codeBackground = isPineapple
-        ? "#fafafa"
-        : isNotion || isMatcha || isAcademia || isBento
-          ? options.colors.codeBg
-          : "rgb(13,17,23)";
-      const codeBorder =
-        isPineapple || isNotion || isMatcha || isAcademia || isBento
-          ? `border:1px solid ${isPineapple ? "#f0f0f0" : options.colors.divider};`
-          : "";
-      const codeShadow = isPineapple ? "box-shadow:0 2px 10px rgba(0,0,0,0.3);" : "";
-      const codeText = wrapLeaf(escapeHtml(block.code));
-
-      // 公众号会把语法高亮产生的多个 span 误识别为多行文本。代码块复制时采用
-      // 单一文字叶子节点，并用 pre-wrap 保留缩进与换行，兼顾移动端窄屏阅读。
-      return `<section style="color:${codeTextColor};background:${codeBackground};font-size:${codeSize}px;border-radius:${isAcademia ? "0" : "8px"};line-height:1.65;margin:${options.style.codeMargin};padding:0;${codeBorder}${codeShadow}">${macDots}<code${langAttr} style="font-size:inherit;line-height:inherit;border-radius:4px;display:block;padding:0.5em 1em 1em;overflow-wrap:anywhere;word-break:break-word;text-indent:0;color:inherit;background:none;white-space:pre-wrap;margin:0;font-family:Menlo, Monaco, Consolas, monospace;">${codeText}</code></section>`;
-    }
+    case "code":
+      return renderCode(block, options);
     case "emphasis": {
       const inner = inlinesToHtml(block.children, options, indexMap) || "<br/>";
       const accent = options.colors.link;
@@ -546,24 +512,12 @@ const blockToHtml = (
         ? `letter-spacing:${options.typography.letterSpacing};`
         : "";
       if (isMatcha) {
-        return `<section style="margin:18px 0;padding:14px 16px;background:#eef7ec;border:1px solid ${options.colors.border};border-left:4px solid ${accent};border-radius:6px;font-family:${options.fontStack};font-size:${options.typography.bodySize};line-height:${options.typography.bodyLineHeight};color:${options.colors.text};${ls}"><p style="overflow-wrap:break-word;margin:0;font-weight:600;">${wrapLeaf(inner)}</p></section>`;
+        return `<section style="margin:18px 0;padding:14px 16px;background:#eef7ec;border:1px solid ${options.colors.border};border-left:4px solid ${accent};border-radius:6px;${fontFamilyStyle(options.fontStack)}font-size:${options.typography.bodySize};line-height:${options.typography.bodyLineHeight};color:${options.colors.text};${ls}"><p style="overflow-wrap:break-word;margin:0;font-weight:600;">${wrapLeaf(inner)}</p></section>`;
       }
-      return `<section style="margin:18px 0;padding:14px 16px;background:${bg};border-left:4px solid ${accent};border-radius:${options.style.radiusMd};font-family:${options.fontStack};font-size:${options.typography.bodySize};line-height:${options.typography.bodyLineHeight};color:${options.colors.text};${ls}"><p style="overflow-wrap:break-word;margin:0;font-weight:600;">${wrapLeaf(inner)}</p></section>`;
+      return `<section style="margin:18px 0;padding:14px 16px;background:${bg};border-left:4px solid ${accent};border-radius:${options.style.radiusMd};${fontFamilyStyle(options.fontStack)}font-size:${options.typography.bodySize};line-height:${options.typography.bodyLineHeight};color:${options.colors.text};${ls}"><p style="overflow-wrap:break-word;margin:0;font-weight:600;">${wrapLeaf(inner)}</p></section>`;
     }
-    case "steps": {
-      const accent = options.colors.link;
-      const bg = options.style.calloutBg ?? options.colors.codeBg;
-      const rows = block.items
-        .map((item, i) => {
-          const inner = inlinesToHtml(item.children, options, indexMap) || "<br/>";
-          const badge = block.ordered
-            ? `<span style="flex:0 0 auto;display:inline-block;width:24px;height:24px;border-radius:50%;background:${accent};color:#fff;font-size:13px;line-height:24px;text-align:center;font-weight:700;margin-right:10px;">${i + 1}</span>`
-            : `<span style="flex:0 0 auto;display:inline-block;width:8px;height:8px;border-radius:50%;background:${accent};margin:9px 14px 0 6px;"></span>`;
-          return `<section style="display:flex;align-items:flex-start;margin:0 0 12px;">${badge}<p style="overflow-wrap:break-word;margin:0;flex:1;min-width:0;font-family:${options.fontStack};font-size:${options.typography.bodySize};line-height:${options.typography.bodyLineHeight};color:${options.colors.text};">${wrapLeaf(inner)}</p></section>`;
-        })
-        .join("");
-      return `<section style="margin:18px 0;padding:16px 16px 4px;background:${bg};border-radius:${options.style.radiusMd};font-family:${options.fontStack};">${rows}</section>`;
-    }
+    case "steps":
+      return renderSteps(block, options, indexMap);
     case "list":
       return listToHtml(block, options, 0, indexMap, imageMap);
     case "table":
@@ -586,49 +540,34 @@ const renderReferencesSection = (
   );
   const itemHtml = items
     .map((item, idx) => {
-      const host = hostnameOf(item.href);
-      const label = item.text.trim() || host;
-      const hostSuffix =
-        label === host ? "" : ` <span style="opacity:0.5;">（${escapeHtml(host)}）</span>`;
-      return `<p style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${options.typography.bodySize};line-height:${options.typography.bodyLineHeight};margin:6px 0;color:${options.colors.text};${options.typography.letterSpacing ? `letter-spacing:${options.typography.letterSpacing};` : ""}">${wrapLeaf(`<span style="opacity:0.6;">[${idx + 1}]</span> <a href="${escapeHtml(
-        item.href
-      )}" style="overflow-wrap:anywhere;color:${options.colors.link};text-decoration:none;border-bottom:1px solid ${options.colors.divider};">${escapeHtml(label)}</a>${hostSuffix}`)}</p>`;
+      // 微信可能移除外链的 href。把地址写进正文，确保读者仍可长按复制。
+      const href = escapeHtml(item.href);
+      const label = item.text.trim();
+      const title = label && label !== item.href ? `${escapeHtml(label)}<br/>` : "";
+      const number = `<span style="color:${options.colors.subText};">[${idx + 1}]</span>`;
+      const link = `<a href="${href}" style="overflow-wrap:anywhere;word-break:break-all;color:${options.colors.link};text-decoration:none;">${href}</a>`;
+      return `<p style="${buildBodyParagraphStyle(options)}text-align:left;">${wrapLeaf(`${number} ${title}${link}`)}</p>`;
     })
     .join("");
   return `${headingHtml}${itemHtml}`;
 };
 
-// 基于 Doc.title 的标题区（强调色短条 + 大标题 + 细分割线）。
-// 仅当 StyleTokens.showTitleHeader 开启且存在标题时输出；首个同名标题移入标题区，保留富文本。
-const getExistingTitleBlock = (doc: Doc): Extract<Block, { type: "heading" }> | undefined => {
+// 页面标题可能独立于正文，也可能同时出现在首个标题块。隐藏时同步移除其链接引用。
+const prepareDocument = (doc: Doc, includeTitle = true) => {
+  const name = doc.title?.trim();
   const first = doc.blocks[0];
-  return first?.type === "heading" &&
-    first.children.map((child) => child.content).join("").trim() === doc.title?.trim()
-    ? first
+  const existing = name && first?.type === "heading" &&
+    first.children.map((child) => child.content).join("").trim() === name ? first : undefined;
+  const body = existing ? { ...doc, blocks: doc.blocks.slice(1) } : doc;
+  const title: HeadingBlock | undefined = includeTitle && name
+    ? existing ?? { type: "heading", level: 1, children: [{ type: "text", content: name }] }
     : undefined;
+  const full = title ? { ...doc, blocks: [title, ...body.blocks] } : body;
+  return { body, title, full, offset: existing ? 1 : 0 };
 };
 
-const renderTitleBlock = (
-  doc: Doc,
-  options: RenderOptions,
-  indexMap: Map<string, number>
-): string => {
-  if (!options.style.showTitleHeader) return "";
-  const title = doc.title?.trim();
-  if (!title) return "";
-  const titleBlock = getExistingTitleBlock(doc) ??
-    { type: "heading" as const, level: 1 as const, children: [{ type: "text" as const, content: title }] };
-  const baseSize = Number.parseFloat(options.typography.bodySize) || 16;
-  if (options.style.skin) return renderSkinTitle(titleBlock, options, options.style.skin, indexMap);
-  const bar = `<p style="overflow-wrap:break-word;margin:0 0 12px;"><span style="display:inline-block;width:36px;height:3px;background:${options.colors.link};"></span></p>`;
-  const heading = `<h1 style="overflow-wrap:break-word;font-family:${options.fontStack};font-size:${Math.round(
-    baseSize * 1.9
-  )}px;font-weight:800;line-height:1.5;margin:0 0 ${Math.round(baseSize * 1.2)}px;color:${options.colors.text};">${inlinesToLeafHtml(titleBlock.children, options, indexMap)}</h1>`;
-  const divider = `<hr style="border:none;border-top:1px solid ${options.colors.divider};margin:0 0 ${Math.round(
-    baseSize * 1.6
-  )}px;" />`;
-  return `<section style="margin:0 0 ${Math.round(baseSize * 0.4)}px;">${bar}${heading}${divider}</section>`;
-};
+const previewAnchor = (html: string, index: number, options: RenderOptions): string =>
+  options.previewAnchors && index >= 0 ? html.replace(/^<(\w+)/, `<$1 data-n2w-block="${index}"`) : html;
 
 export const renderDocToHtml = (
   doc: Doc,
@@ -636,17 +575,24 @@ export const renderDocToHtml = (
   imageMap?: ImageMap
 ): string => {
   const options = mergeRenderOptions(overrides);
-  const { items, indexMap } = collectReferences(doc);
-  const titleHtml = renderTitleBlock(doc, options, indexMap);
-  const bodyDoc = titleHtml && getExistingTitleBlock(doc) ? { ...doc, blocks: doc.blocks.slice(1) } : doc;
-  // Notion exports may contain only body H2/H3 blocks (the page title is separate).
-  // Keep those at chapter size instead of treating every chapter as an article title.
-  const hasExplicitH1 = bodyDoc.blocks.some((block) => block.type === "heading" && block.level === 1);
-  const chapterSized = Boolean(titleHtml) || (Boolean(options.style.skin) && !hasExplicitH1);
-  const headingLevelMap = buildHeadingLevelMap(bodyDoc, chapterSized ? 2 : 1);
-  const chapterNumbers = options.style.skin ? buildChapterNumbers(bodyDoc, headingLevelMap) : undefined;
-  const bodyHtml = bodyDoc.blocks
-    .map((block) => blockToHtml(block, options, indexMap, imageMap, headingLevelMap, chapterNumbers))
+  const { body, title, full, offset } = prepareDocument(doc, options.includeTitle);
+  const { items, indexMap } = collectReferences(full);
+  let titleHtml = "";
+  if (title) {
+    const heading = options.style.skin
+      ? renderSkinTitle(title, options, options.style.skin, indexMap)
+      : blockToHtml({ ...title, level: 1 }, options, indexMap);
+    titleHtml = previewAnchor(heading, offset - 1, options);
+  }
+  // 公众号标题单列时，开关正文标题也不应改变其他章节的层级和编号。
+  const hasH1 = body.blocks.some((block) => block.type === "heading" && block.level === 1);
+  const headingLevelMap = buildHeadingLevelMap(body, doc.title?.trim() || !hasH1 ? 2 : 1);
+  const chapterNumbers = options.style.skin ? buildChapterNumbers(body, headingLevelMap) : undefined;
+  const bodyHtml = body.blocks
+    .map((block, index) => {
+      const html = blockToHtml(block, options, indexMap, imageMap, headingLevelMap, chapterNumbers);
+      return previewAnchor(html, index + offset, options);
+    })
     .join("");
   const referencesHtml = renderReferencesSection(items, options, indexMap);
   return `${titleHtml}${bodyHtml}${referencesHtml}`;
@@ -703,8 +649,11 @@ const inlineToMarkdown = (inline: Inline): string => {
       return `<mark>${escapeMarkdownText(inline.content)}</mark>`;
     case "code":
       return `\`${inline.content.replace(/`/g, "\\`")}\``;
-    case "link":
-      return `[${escapeMarkdownText(inline.content)}](${normalizeHref(inline.href)})`;
+    case "link": {
+      const href = normalizeHref(inline.href);
+      const label = escapeMarkdownText(inline.content);
+      return href ? `[${label}](${href})` : label;
+    }
     default:
       return "";
   }
@@ -753,7 +702,13 @@ const tableToMarkdown = (table: TableBlock): string => {
   return rows.map((cols) => `| ${cols.join(" | ")} |`).join("\n");
 };
 
-export const renderDocToText = (doc: Doc): string => {
+type TitleOptions = Pick<RenderOptions, "includeTitle">;
+
+const stepPrefix = (children: Inline[], ordered: boolean, index: number): string =>
+  hasStepMarker(children) ? "" : ordered ? `${index + 1}. ` : "- ";
+
+export const renderDocToText = (source: Doc, options?: TitleOptions): string => {
+  const { full: doc } = prepareDocument(source, options?.includeTitle);
   const { items, indexMap } = collectReferences(doc);
   const bodyText = doc.blocks
     .map((block) => {
@@ -772,7 +727,7 @@ export const renderDocToText = (doc: Doc): string => {
           return block.items
             .map(
               (item, idx) =>
-                `${block.ordered ? `${idx + 1}. ` : "- "}${inlinesToText(item.children, indexMap)}`
+                `${stepPrefix(item.children, block.ordered, idx)}${inlinesToText(item.children, indexMap)}`
             )
             .join("\n");
         case "divider":
@@ -800,7 +755,8 @@ export const renderDocToText = (doc: Doc): string => {
   return `${bodyText}\n\n参考资料\n${referencesText}`;
 };
 
-export const renderDocToMarkdown = (doc: Doc): string => {
+export const renderDocToMarkdown = (source: Doc, options?: TitleOptions): string => {
+  const { full: doc } = prepareDocument(source, options?.includeTitle);
   const body = doc.blocks
     .map((block) => {
       switch (block.type) {
@@ -826,7 +782,7 @@ export const renderDocToMarkdown = (doc: Doc): string => {
           return block.items
             .map(
               (item, idx) =>
-                `${block.ordered ? `${idx + 1}.` : "-"} ${inlinesToMarkdown(item.children).trim()}`
+                `${stepPrefix(item.children, block.ordered, idx)}${inlinesToMarkdown(item.children).trim()}`
             )
             .join("\n");
         case "divider":

@@ -4,12 +4,12 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-Notion2WeChat — a Chrome Extension (Manifest V3) that converts Notion pages into WeChat-optimized HTML/Markdown with AI-powered translation. Built with pure TypeScript (no framework), bundled with esbuild, using the OpenAI SDK for translation.
+Notion2WeChat is a Manifest V3 Chrome extension for converting Notion, Feishu and Lark pages to WeChat HTML and Markdown. It uses plain TypeScript, esbuild and the OpenAI SDK for optional translation, formatting and illustration.
 
 ## Commands
 
 ```bash
-npm run build       # Production build → dist/background.js + dist/content.js + dist/feishu-bridge.js
+npm run build       # Production build → dist/{background,content,feishu-bridge,options}.js
 npm run dev         # Watch mode (rebuilds on file change)
 npm run typecheck   # TypeScript type checking (tsc --noEmit)
 npm test            # Bundle and run all tests with esbuild + Node's built-in test runner
@@ -23,56 +23,58 @@ Use `/Users/andrewwong/dev/ClaudeCode/Notion-Plugin` as the canonical working di
 
 ## Build Details
 
-- **Bundler:** esbuild targeting Chrome 114 (ES2020, ESM format)
-- **Entry points:** `src/background.ts`, `src/content.ts`, and `src/feishu-bridge.ts` → `dist/`
-- **Special loader:** `.md` files are loaded as text strings (used for prompt templates in `src/prompts/`)
-- **Type declarations:** `src/md.d.ts` declares `*.md` modules as strings
+- esbuild targets Chrome 114 and emits ESM bundles under `dist/`.
+- Entry points are `src/background.ts`, `src/content.ts`, `src/feishu-bridge.ts` and `src/options.ts`.
+- The build and watch scripts import `src/prompts/*.md` and drawer CSS as strings. Their declarations live in `src/md.d.ts`.
 
 ## Architecture
 
 ### Extension Structure (Manifest V3)
 
-- **Background service worker** (`background.ts`) — Manages translation jobs via OpenAI API, persists job state in `chrome.storage.session`, communicates with content script through `chrome.runtime.Port`
-- **Content script** (`content.ts`) — Minimal entry point, injects the UI drawer into Notion pages and listens for extension icon click messages
+- **Background service worker** (`background.ts`, `background-formatting.ts`, `background-illustration.ts`) — Runs model requests, checks document origins and persists per-tab job state in `chrome.storage.session`.
+- **Content script** (`content.ts`) — Opens the drawer in response to extension icon messages. `site.ts` and `platform.ts` identify supported pages and select the extractor.
+- **Extension settings** (`options.html`, `options.ts`) — Manages model settings outside the host page. `credentials.ts` reads credentials in trusted extension contexts. `background-storage.ts` serves public configuration, preferences and scoped result cache requests through `drawer-api.ts`.
 
 ### Data Pipeline
 
 ```
-Notion DOM → extractor → Doc → renderer → HTML/Markdown
-                          ↓
-                    translation → translated Doc → renderer
+Notion / Feishu → extractor → Doc → original or translated draft
+                                       ↓
+                            formatting + illustrations
+                                       ↓
+                                HTML / Markdown
 ```
 
-1. **`extractor.ts`** — Parses Notion's DOM into a structured `Doc` (defined in `types.ts`). Handles headings, paragraphs, lists, tables, images, code blocks, callouts, quotes, and inline formatting
-2. **`renderer.ts`** — Converts `Doc` to WeChat-optimized HTML (inline styles, link reference numbering) or Markdown. Implements 17 theme presets with custom typography and delegates the 8 modern themes to `renderer-skin.ts`; preserve WeChat text-leaf wrappers and safe line heights when changing styles
-3. **`translation.ts`** — Orchestration layer: serializes Doc to XML for translation, parses translated XML back, applies translations to document structure. Also handles language detection and document hashing for cache invalidation
-4. **`translation-service.ts`** — OpenAI API client with retry logic (2 attempts, 90s timeout), document chunking for large docs, and two-phase flow (analysis → translation in Normal mode)
+1. **`extractor.ts` and `feishu-extractor.ts`** collect titles and ordered blocks into `Doc`. The Feishu extractor combines structured data from `feishu-bridge.ts` with scrolling DOM samples when data is incomplete.
+2. **`translation.ts` and `translation-service.ts`** detect language, serialize individual translation units, chunk requests, validate results and restore local inline attributes. Normal mode analyzes terminology before translation. Invalid units get one targeted retry. Transport failures have a separate two-attempt limit and a 90-second request timeout.
+3. **`formatting.ts` and `illustration.ts`** validate suggestions against source block IDs. Apply formatting with an anchor map so illustrations stay attached when groups merge. Their service modules handle model calls. Illustration planning and confirmed generation are separate requests.
+4. **`renderer.ts`** emits inline-styled WeChat HTML, plain text or Markdown. Keep title handling consistent across templates. Mobile table transformations and preview anchors apply only to HTML. Exclude preview anchors from copied output.
 
 ### Supporting Files
 
 - **`types.ts`** — `Doc`/`Block`/`Inline` discriminated union types (the core data model)
 - **`theme.ts` / `theme-presets.ts`** — Style tokens, font stacks, and 17 theme presets (8 modern + 9 legacy)
-- **`theme-skins.ts` / `renderer-skin.ts`** — Structural "skins" for modern themes (heading, quote, callout, divider, table, image, code and step variants). Only WeChat-safe inline styles: no flex, box-shadow, SVG or positioning
+- **`theme-skins.ts` / `renderer-skin.ts`** — Structural variants for the 8 modern themes. Preserve text-leaf wrappers and safe line heights in all 17 exports. Avoid flex, box-shadow, SVG and positioning in article HTML. The drawer has its own CSS.
 - **`render-helpers.ts`** — Shared inline rendering (escaping, leaf wrappers, strong/link styles, body paragraph style)
 - **`persistent-cache.ts`** — `chrome.storage.local` result cache (translation / formatting / illustration) with an index, TTL and per-kind entry limits, so results survive extension reloads
-- **`preferences.ts`** — Persisted preview preferences (theme, font, font scale)
+- **`preferences.ts` / `publishing.ts`** — Preference key, legacy scale migration, typography, layout, locked edits and image readiness
 - **`virtual-scroll.ts`** — Ordered accumulation of virtualized Notion blocks with original scroll-position restoration
 - **`translation-config.ts`** — Model config, target language options, audience/style presets
-- **`translation-models.json`** — Available translation models (loaded at build time)
+- **`translation-models.json` / `image-models.json`** — Available language and image models (loaded at build time)
 - **`clipboard.ts`** — Clipboard write utilities (HTML + plain text)
-- **`src/prompts/*.md`** — Translation prompt templates (inlined as strings by esbuild)
+- **`src/prompts/*.md`** — Translation, formatting and illustration templates
 
 ### UI (`ui.ts`)
 
-The largest file (~2k lines). Manages the entire drawer interface: theme/font/size controls, translation state machine (idle → translating → success/error), preview switching (original/translated, wechat/markdown), settings panel for OpenAI config, and translation caching with TTL.
+`ui.ts` coordinates preview, review and export. `drawer-view.ts` and `drawer.css` define the Shadow DOM interface. `style-panel.ts` manages templates and typography. `review-panel.ts` displays editable suggestions. `drafts.ts` holds separate edits and illustrations for original and translated versions. `jobs.ts` matches background progress and results to the current task and document. `image-loader.ts` tracks cancellable image preloading.
 
 ### Communication Pattern
 
-Content script ↔ Background worker communication uses `chrome.runtime.connect()` ports. The background worker broadcasts translation progress to all subscribed UI instances. Translation jobs are persisted in `chrome.storage.session` and restored on service worker restart.
+Long-running jobs use named `chrome.runtime.connect()` ports. The drawer can query job state after reconnecting. Completed results can be restored from session state or the local cache. Interrupted requests may need to be restarted. Settings, cache and connection tests use `chrome.runtime.sendMessage()`.
 
 ### Key Conventions
 
-- All configuration (API keys, model settings) stored via Chrome Storage API — no `.env` files
+- Store settings through Chrome Storage, without `.env` files. Keep credentials in the extension options page and background worker. Send only public configuration and task-specific data to content scripts.
 - `structuredClone` used extensively for immutable document transformations
 - Chinese (zh-CN) is the primary UI language
-- Host permissions include Notion domains, AWS/CloudFront (for images), and OpenAI API
+- Host permissions include Notion, Feishu, Lark, image hosts and the OpenAI API. Keep `manifest.json` and document URL checks in `site.ts` aligned.

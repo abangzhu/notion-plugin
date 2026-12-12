@@ -1,3 +1,6 @@
+import { setupStorage } from "./background-storage";
+import { withCredentials, safeServiceError } from "./credentials";
+import { platformForURL } from "./site";
 import { analyzeTranslationSource, translateInputs } from "./translation-service";
 import {
   collectTranslationInputs,
@@ -20,11 +23,7 @@ type BackgroundTranslationJob = {
   state: TranslationBackgroundState;
 };
 
-void chrome.storage.session
-  .setAccessLevel({ accessLevel: "TRUSTED_AND_UNTRUSTED_CONTEXTS" })
-  .catch((error) => {
-    console.warn("Failed to expose storage.session to content scripts", error);
-  });
+setupStorage();
 
 const translationJobs = new Map<number, BackgroundTranslationJob>();
 const translationSubscribers = new Map<number, Set<chrome.runtime.Port>>();
@@ -42,7 +41,12 @@ const persistTranslationJobState = async (
 ) => {
   const key = getTranslationJobStorageKey(tabId);
   if (state) {
-    await chrome.storage.session.set({ [key]: state });
+    try {
+      await chrome.storage.session.set({ [key]: state });
+    } catch {
+      // A large illustration may exhaust session quota. Live jobs still use memory.
+      await chrome.storage.session.remove(key).catch(()=>undefined);
+    }
     return;
   }
 
@@ -158,7 +162,7 @@ const ensureContentScript = async (tabId: number) => {
 };
 
 chrome.action.onClicked.addListener(async (tab) => {
-  if (!tab.id) return;
+  if (!tab.id || platformForURL(tab.url) === "unknown") return;
   try {
     await chrome.tabs.sendMessage(tab.id, { type: "toggleDrawer" });
   } catch (error) {
@@ -179,7 +183,7 @@ const runTranslationJob = async (tabId: number, request: TranslationJobRequest) 
     request,
     state: createProgressState(request, {
       step: "prepare",
-      label: request.settings.mode === "normal" ? "步骤 1/4：准备翻译内容" : "步骤 1/3：准备翻译内容"
+      label: "准备翻译内容"
     })
   };
 
@@ -241,8 +245,11 @@ const runTranslationJob = async (tabId: number, request: TranslationJobRequest) 
     return true;
   };
 
+  let key = "";
   try {
-    const { doc, settings, sourceHash } = request;
+    const { doc } = request;
+    const settings = await withCredentials(request.settings, "translation");
+    key = settings.apiKey;
     const inputs = collectTranslationInputs(doc);
 
     await publishProgress({
@@ -300,7 +307,7 @@ const runTranslationJob = async (tabId: number, request: TranslationJobRequest) 
     await publishProgress({
       step: "apply",
       label: settings.mode === "normal" ? "步骤 4/4：生成预览" : "步骤 3/3：生成预览",
-      detail: `源内容版本 ${sourceHash}`
+      detail: "核对译文与原文"
     });
 
     await publishResult(outputs);
@@ -313,11 +320,7 @@ const runTranslationJob = async (tabId: number, request: TranslationJobRequest) 
       return;
     }
 
-    await publishError(
-      error instanceof Error
-        ? error.message
-        : `翻译失败 (模型: ${request.settings.model})：请检查模型配置和网络状态`
-    );
+    await publishError(safeServiceError(error, key));
   }
 };
 
@@ -325,7 +328,7 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== TRANSLATION_PORT_NAME) return;
 
   const tabId = getTabIdFromPort(port);
-  if (tabId == null) {
+  if (tabId == null || platformForURL(port.sender?.url)==="unknown") {
     port.disconnect();
     return;
   }

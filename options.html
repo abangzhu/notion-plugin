@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Notion2WeChat · 扩展设置</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f7f5;color:#202823;font:15px/1.65 system-ui,sans-serif}
+main,footer>div{width:min(740px,92%);margin:auto}
+main{padding:42px 0 112px}
+header{margin-bottom:26px}
+small{color:#11694d;font-weight:650;letter-spacing:.04em}
+h1,h2,p{margin:0}
+h1{font-size:30px;margin:6px 0}
+h2{font-size:19px}
+p,summary{font-size:14px;color:#59655e}
+section{background:white;border:1px solid #e0e5e1;border-radius:14px;padding:24px;margin-top:18px}
+label{display:block;margin-top:16px;font-size:14px;font-weight:550}
+input,textarea,select,button{font:400 14px/1.55 system-ui,sans-serif;border-radius:8px;border:1px solid #cdd6d0;background:white;color:inherit;padding:9px 12px}
+input,textarea,select{display:block;width:100%;margin-top:6px;min-width:0}
+textarea{resize:vertical}
+button,summary{cursor:pointer;white-space:nowrap}
+button:hover{background:#edf3ef}
+button:disabled{opacity:.6;cursor:wait}
+:focus-visible{outline:2px solid #15865f;outline-offset:2px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0 18px}
+.row,footer>div{display:flex;gap:10px;align-items:center}
+.row{margin-top:12px}
+.row input{margin:0}
+details{margin-top:18px}
+footer{position:fixed;bottom:0;left:0;right:0;background:white;border-top:1px solid #e0e5e1;padding:15px 0}
+footer span{flex:1;font-size:14px;color:#176348}
+footer [data-error=true]{color:#ac341e}
+button[type=submit]{background:#106948;border:none;color:white;font-weight:600;padding:11px 24px}
+</style>
+<form autocomplete="off">
+<main>
+<header><small>Notion2WeChat</small><h1>扩展设置</h1><p>复制和切换模板无需配置。仅在主动使用 AI 时，才会将相关文稿内容发送到下方服务。</p></header>
+<fieldset disabled style="border:0;padding:0;margin:0;min-width:0">
+<section>
+<h2>连接模型服务</h2>
+<p>密钥仅保存在此浏览器的扩展存储中。自定义网关会接收密钥，请确认地址可信。</p>
+<label for="apiKey">API Key</label>
+<div class="row"><input type="password" autocomplete="off" id="apiKey" spellcheck="false" placeholder="留空可关闭 AI 功能"><button type="button" id="reveal">显示</button></div>
+<label>兼容 OpenAI 的接口地址<input type="url" id="baseURL" placeholder="默认 https://api.openai.com/v1" spellcheck="false"></label>
+<div class="grid">
+<label>语言模型<input list="models" id="model" required spellcheck="false"></label>
+<label>图片模型<select id="imageModel"></select></label>
+</div>
+<datalist id="models"></datalist>
+<div class="row"><button type="button" id="test">测试连接</button><p>使用当前填写的语言模型发起一次简短请求。</p></div>
+</section>
+<section>
+<h2>翻译</h2>
+<p>自动建议与原文相反的方向。语言不明确时使用默认目标。</p>
+<div class="grid">
+<label>默认目标<select id="targetLanguage"></select></label>
+<label>模式<select id="mode"><option value="normal">标准 · 先分析术语与语气</option><option value="quick">快速 · 直接翻译</option></select></label>
+<label>读者<select id="audience"></select></label>
+<label>语气<select id="stylePreset"></select></label>
+</div>
+<label>术语表<textarea id="glossary" rows="3" placeholder="每行一项，例如 inference = 推理"></textarea></label>
+<label>保留原文的词语<textarea id="preserveTerms" rows="2" placeholder="例如 OpenAI、Notion"></textarea></label>
+<label>补充说明<textarea id="extraInstructions" rows="3"></textarea></label>
+<details><summary>长文分段</summary><div class="grid">
+<label>分段字符数<input type="number" id="chunkThreshold" min="2000" required></label>
+<label>每段最多单元数<input type="number" id="chunkMaxUnits" min="1" required></label>
+</div></details>
+</section>
+<section>
+<h2>智能排版</h2>
+<p>模型只能选择原文中的位置和样式。每一处修改可在预览中单独撤销。</p>
+<label>排版强度<select id="aggressiveness"><option value="conservative">克制</option><option value="balanced">平衡</option><option value="bold">鲜明</option></select></label>
+<label>排版提示词<textarea rows="7" id="instructions"></textarea></label>
+<div class="row"><button type="button" id="resetFormat">恢复默认</button><button type="button" id="copyFormat">复制提示词</button></div>
+</section>
+<section>
+<h2>智能配图</h2>
+<p>先用语言模型规划插图，确认后才会请求图片模型。默认画风跟随模板，自定义内容优先。</p>
+<label>每篇最多生成几张<input type="number" min="1" max="4" id="maxImages" required></label>
+<label>画风提示词<textarea rows="6" id="stylePrompt"></textarea></label>
+<div class="row"><button type="button" id="resetStyle">恢复默认</button><button type="button" id="copyStyle">复制提示词</button></div>
+</section>
+</fieldset>
+</main>
+<footer><div><span role="status" aria-live="polite"></span><button type="submit" disabled>保存设置</button></div></footer>
+</form>
+<script type="module" src="dist/options.js"></script>
+</html>

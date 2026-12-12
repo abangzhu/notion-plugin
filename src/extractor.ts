@@ -89,6 +89,12 @@ const extractInlinesFromNode = (node: Node): Inline[] => {
     return text ? [{ type: "link", content: text, href }] : [];
   }
 
+  // A formatting wrapper around a link or code span must not flatten its
+  // interactive or verbatim content into text.
+  if (node.querySelector("a[href], code, .inline-code")) {
+    return extractInlinesFromNodes(Array.from(node.childNodes));
+  }
+
   if (isInlineCodeEl(node)) {
     const text = node.textContent ?? "";
     return text ? [{ type: "code", content: text }] : [];
@@ -107,14 +113,6 @@ const extractInlinesFromNode = (node: Node): Inline[] => {
   }
 
   if (isUnderlineEl(node)) {
-    // If the underline span wraps a link, recurse to preserve href
-    if (node.querySelector("a[href]")) {
-      const inlines: Inline[] = [];
-      node.childNodes.forEach((child) => {
-        inlines.push(...extractInlinesFromNode(child));
-      });
-      return inlines;
-    }
     const text = node.textContent ?? "";
     const accent = hasAccentColor(node);
     return text ? [{ type: "underline", content: text, ...(accent ? { color: "accent" } : {}) }] : [];
@@ -291,7 +289,8 @@ const getBlockElements = (root: Element): HTMLElement[] => {
   const allBlocks = Array.from(root.querySelectorAll<HTMLElement>("[data-block-id]"));
   return allBlocks.filter((block) => {
     const parentBlock = block.parentElement?.closest("[data-block-id]");
-    return parentBlock == null;
+    const nested = parentBlock && parentBlock !== root && root.contains(parentBlock);
+    return !nested && !block.matches("h1.notion-page-block, .notion-page-title");
   });
 };
 
@@ -597,6 +596,16 @@ const extractBlock = (blockEl: HTMLElement): Block | null => {
 const getNotionRoot = (): Element => document.querySelector(".notion-page-content") ??
   document.querySelector('[class*="notion-page-content"]') ?? document.body;
 
+// The page title normally lives above .notion-page-content, outside the
+// virtualized article. Do not promote a generic body H1 or a linked page.
+const readNotionTitle = (root: Element): string | undefined => {
+  const page = root.closest(".notion-page-content-container, .notion-frame") ?? document;
+  const title = page.querySelector(
+    'h1.notion-page-block, .notion-page-block h1, .notion-page-title, .notion-page-block [data-content-editable-leaf="true"]:not(.notion-page-content *)'
+  );
+  return title ? stripInvisibleChars(title.textContent ?? "").trim() || undefined : undefined;
+};
+
 const extractNotionRoot = async (root: Element, url: string): Promise<Doc> => {
   const assertCurrentPage = () => {
     if (!root.isConnected || getNotionRoot() !== root || window.location.href !== url) {
@@ -604,6 +613,7 @@ const extractNotionRoot = async (root: Element, url: string): Promise<Doc> => {
     }
   };
   assertCurrentPage();
+  let title = readNotionTitle(root);
   const scrollContainer = findScrollContainer(root);
   let blocks: Block[];
 
@@ -618,6 +628,7 @@ const extractNotionRoot = async (root: Element, url: string): Promise<Doc> => {
       waitForContent: () => waitForVirtualizedContent(root, scrollContainer, assertCurrentPage),
       readItems: () => {
         assertCurrentPage();
+        title ??= readNotionTitle(root);
         return getVisibleBlockElements(root, scrollContainer).flatMap((element) => {
           const id = element.dataset.blockId;
           const block = extractBlock(element);
@@ -634,6 +645,7 @@ const extractNotionRoot = async (root: Element, url: string): Promise<Doc> => {
   const mergedBlocks = mergeAdjacentCodeBlocks(mergeAdjacentLists(blocks));
 
   return {
+    ...(title ? { title } : {}),
     blocks: mergedBlocks
   };
 };

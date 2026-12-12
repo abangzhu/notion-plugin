@@ -29,7 +29,9 @@ test("code remains readable after changing font size in every theme, with one We
       assert.match(code[1], /font-size:inherit;/, theme.id);
       assert.match(code[1], /line-height:inherit;/, theme.id);
       assert.match(code[1], /white-space:pre-wrap;/, theme.id);
-      assert.equal(code[2], '<span leaf="">const value = &quot;&lt;test&gt;&quot;;\n  return value;</span>', theme.id);
+      assert.equal(code[2].match(/<span leaf="">/g)?.length, 1, theme.id);
+      const uncolored = code[2].replace(/<span style="color:#[a-f0-9]+;">([^<]*)<\/span>/g, "$1");
+      assert.equal(uncolored, '<span leaf="">const value = &quot;&lt;test&gt;&quot;;\n  return value;</span>', theme.id);
       assert.doesNotMatch(html, /font-size:90%|class="hljs/, theme.id);
     }
   }
@@ -47,10 +49,10 @@ test("article titles stay above chapter headings without changing Markdown headi
     assert.deepEqual(headings.map((heading) => heading[1]), ["1", "2", "3"], themeId);
     const sizes = headings.map((heading) => Number(heading[2].match(/font-size:(\d+)px/)?.[1]));
     assert.ok(sizes[0] > sizes[1] && sizes[1] > sizes[2], `${themeId}: ${sizes}`);
-    assert.ok(sizes[1] >= 22 && sizes[1] <= 24, `${themeId}: chapter size ${sizes[1]}`);
+    assert.ok(sizes[1] >= 20 && sizes[1] <= 23, `${themeId}: chapter size ${sizes[1]}`);
     if (themeId === "apple") assert.match(headings[0][2], /color:#1d1d1f;/);
   }
-  assert.equal(renderDocToMarkdown(doc), "## 章节标题\n\n### 子章节标题");
+  assert.equal(renderDocToMarkdown(doc), "# 文章标题\n\n## 章节标题\n\n### 子章节标题");
 });
 
 test("an existing title is rendered once while an H3-only article still gets clear chapter styling", () => {
@@ -61,9 +63,9 @@ test("an existing title is rendered once while an H3-only article still gets cle
   const html = renderDocToHtml(doc, optionsFor("apple"));
   assert.equal(html.match(/文章标题/g)?.length, 1);
   assert.match(html, /<h1[^>]*><span leaf=""><strong[^>]*>文章标题<\/strong><\/span><\/h1>/);
-  assert.match(html, /<h2[^>]*font-size:22px;[^>]*>.*章节标题/);
+  assert.match(html, /<h2[^>]*font-size:21px;[^>]*>.*章节标题/);
   const withoutTitle = renderDocToHtml({ blocks: doc.blocks.slice(1) }, optionsFor("apple"));
-  assert.match(withoutTitle, /<h2[^>]*font-size:22px;[^>]*>.*章节标题/);
+  assert.match(withoutTitle, /<h2[^>]*font-size:21px;[^>]*>.*章节标题/);
 });
 
 test("Notion body-only H2 chapters are not promoted to oversized article titles", () => {
@@ -75,14 +77,14 @@ test("Notion body-only H2 chapters are not promoted to oversized article titles"
   for (const themeId of MODERN_IDS) {
     const html = renderDocToHtml(doc, optionsFor(themeId));
     assert.doesNotMatch(html, /<h1/);
-    assert.equal([...html.matchAll(/<h2[^>]*font-size:22px;/g)].length, 2);
+    assert.equal([...html.matchAll(/<h2[^>]*font-size:2[0-3]px;/g)].length, 2);
     assert.equal(renderDocToMarkdown(doc), "## 章节一\n\n### 小节\n\n## 章节二");
   }
   const explicitTitle = renderDocToHtml({ blocks: [
     { type: "heading", level: 1, children: [{ type: "text", content: "显式主标题" }] },
     ...doc.blocks
   ] }, optionsFor("apple"));
-  assert.match(explicitTitle, /<h1[^>]*font-size:30px;[^>]*>.*显式主标题/);
+  assert.match(explicitTitle, /<h1[^>]*font-size:28px;[^>]*>.*显式主标题/);
 });
 
 test("all themes keep mixed inline text in WeChat leaf nodes across every text block", () => {
@@ -140,7 +142,7 @@ test("long technical text and links can wrap in headings, cards, lists and refer
     for (const container of containers) assert.match(container[0], /^<[^>]*overflow-wrap:(?:break-word|anywhere);/, theme.id);
     for (const link of html.matchAll(/<a\b[^>]*>/g)) assert.match(link[0], /overflow-wrap:anywhere;/, theme.id);
     for (const code of html.matchAll(/<code\b[^>]*>/g)) assert.match(code[0], /overflow-wrap:anywhere;/, theme.id);
-    if (html.includes("display:flex")) assert.match(html, /min-width:0;/, theme.id);
+    assert.doesNotMatch(html, /display:flex/, theme.id);
   }
 });
 

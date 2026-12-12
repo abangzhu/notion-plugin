@@ -183,3 +183,15 @@ test("allows blank space above the article and bottom padding while collecting a
     Array.from({ length: 8 }, (_, index) => `Paragraph ${index}`));
   assert.equal(page.scroller.scrollTop, 350);
 });
+
+test("reads a separate Notion title mounted at the start of the scroll without adding a synthetic block", async (context) => {
+  const page = createPage(context);
+  const lookup = document.querySelector.bind(document);
+  context.mock.method(document, "querySelector", (selector: string) => selector.includes("notion-page-title")
+    ? (page.scroller.scrollTop === 0 ? { textContent: "  独立标题\u200b " } : null)
+    : lookup(selector));
+  const doc = await settle(context, extractDocFromNotion());
+  assert.equal(doc.title, "独立标题");
+  assert.equal(doc.blocks.length, 8);
+  assert.equal(page.scroller.scrollTop, 350);
+});

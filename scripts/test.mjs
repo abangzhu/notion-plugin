@@ -27,7 +27,7 @@ try {
     outdir: outputDir,
     outExtension: { ".js": ".mjs" },
     sourcemap: coverage ? false : "inline",
-    loader: { ".md": "text" }
+    loader: { ".md": "text", ".css": "text" }
   });
   const code = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [

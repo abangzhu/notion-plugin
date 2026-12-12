@@ -28,7 +28,7 @@ const sample: Doc = { title: "标题", blocks: [
   { type: "emphasis", children: [text("结论")] },
   { type: "divider" },
   h2("怎么做"),
-  { type: "steps", ordered: true, items: [{ children: [text("第一步")] }, { children: [text("第二步")] }] },
+  { type: "steps", ordered: true, items: [{ children: [text("打开文件")] }, { children: [text("确认内容")] }] },
   { type: "table", rows: [{ isHeader: true, cells: [{ children: [{ type: "bold", content: "表头" }] }] }, { cells: [{ children: [text("单元格")] }] }] },
   { type: "code", language: "ts", code: "const a = 1;" }
 ] };
@@ -84,31 +84,33 @@ test("numbered chapter styles add 01/02 only when the author did not number chap
   assert.doesNotMatch(single, />01<\/span>/, "a lone chapter is not numbered");
 });
 
-test("text on solid accent blocks stays readable (no accent-on-accent bold)", () => {
+test("tech headings and table headers retain dark text when the background is stripped", () => {
   const doc: Doc = { blocks: [
     { type: "heading", level: 2, children: [text("章节"), { type: "bold", content: "加粗" }] },
     { type: "heading", level: 2, children: [text("章节二")] }
   ] };
   const tech = optionsFor("tech");
   const html = renderDocToHtml(doc, tech);
-  const pill = html.match(/<h2[^>]*>[\s\S]*?<\/h2>/)![0];
-  assert.match(pill, new RegExp(`background:${tech.colors.link}`));
-  const strong = pill.match(/<strong style="([^"]*)"/)![1];
+  const heading = html.match(/<h2[^>]*>[\s\S]*?<\/h2>/)![0];
+  assert.match(heading, new RegExp(`border-left:4px solid ${tech.colors.link}`));
+  assert.match(heading, new RegExp(`color:${tech.colors.text}`));
+  const strong = heading.match(/<strong style="([^"]*)"/)![1];
   assert.doesNotMatch(strong, new RegExp(`color:${tech.colors.link}`));
 
   const table = renderDocToHtml(sample, tech).match(/<th[\s\S]*?<\/th>/)![0];
+  assert.match(table, new RegExp(`color:${tech.colors.text}`));
   assert.doesNotMatch(table.match(/<strong style="([^"]*)"/)![1], new RegExp(`color:${tech.colors.link}`));
 });
 
-test("inline code and highlights on solid accent blocks do not inherit white text on a light background", () => {
+test("inline code and highlights in headings do not inherit white text on a light background", () => {
   const tech = optionsFor("tech");
   const html = renderDocToHtml({ blocks: [
     { type: "heading", level: 2, children: [text("运行"), { type: "code", content: "npm" }, { type: "highlight", content: "重点", highlightColor: "#fef08a" }] },
     { type: "heading", level: 2, children: [text("第二章")] }
   ] }, tech);
-  const pill = html.match(/<h2[^>]*>[\s\S]*?<\/h2>/)![0];
-  assert.doesNotMatch(pill, new RegExp(`<code style="[^"]*background:${tech.colors.inlineCodeBg}`));
-  assert.match(pill, /<mark style="[^"]*color:#1f1f1f;/);
+  const heading = html.match(/<h2[^>]*>[\s\S]*?<\/h2>/)![0];
+  assert.match(heading, new RegExp(`<code style="[^"]*background:${tech.colors.inlineCodeBg}`));
+  assert.match(heading, /<mark style="[^"]*color:#1f1f1f;/);
 });
 
 test("step badges never wrap and use a hanging indent for multi-line steps", () => {

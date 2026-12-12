@@ -2,41 +2,21 @@ import { extractDocFromNotion } from "./extractor";
 import { extractDocFromFeishu } from "./feishu-extractor";
 import type { Doc } from "./types";
 
-export type Platform = "notion" | "feishu" | "unknown";
+import { platformForURL, type Platform } from "./site";
+export type { Platform };
 
 const NOTION_PAGE_ID_PATTERN = /[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i;
 
-export const detectPlatform = (): Platform => {
-  const { hostname, pathname } = window.location;
+export const detectPlatform = (): Platform => platformForURL(window.location.href);
 
-  if (
-    hostname === "www.notion.so" ||
-    hostname === "notion.so" ||
-    hostname === "app.notion.com" ||
-    hostname === "www.notion.com" ||
-    hostname.endsWith(".notion.site")
-  ) {
-    return "notion";
-  }
-
-  if (
-    (hostname.endsWith(".feishu.cn") || hostname.endsWith(".larksuite.com")) &&
-    (pathname.includes("/docx/") || pathname.includes("/wiki/"))
-  ) {
-    return "feishu";
-  }
-
-  return "unknown";
-};
-
-export const extractDoc = async (): Promise<Doc> => {
+export const extractDoc = async (refresh = false): Promise<Doc> => {
   const platform = detectPlatform();
 
   switch (platform) {
     case "notion":
       return extractDocFromNotion();
     case "feishu":
-      return await extractDocFromFeishu();
+      return await extractDocFromFeishu({refresh});
     case "unknown":
       return { blocks: [] };
   }
